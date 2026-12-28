@@ -28,6 +28,9 @@ cd your-repo && radar       # what collides right now
 radar hook install          # warn Claude Code before it edits (asks first)
 ```
 
+`radar --check "npm ci && npm test"` also finds merges that git accepts but that break the tests. It runs the
+command on code from every worktree, in temporary copies: [details](docs/how-it-works.md#clean-merges-that-break---check).
+
 For pull requests, add `.github/workflows/conflict-radar.yml` and get this comment:
 
 ![GitHub says a pull request is ready to merge. Below it, Conflict Radar says it conflicts with pull request 1.](docs/pull-request.png)

@@ -5,13 +5,15 @@
 before anything is merged, which files will conflict, which are risky, and a merge order.
 
 ## Architecture (`src/radar/`)
-- `cli.py`: argparse entry point (`hook` goes to `hookinstall.py`; `--repo`, `--base`, `--json`); exit codes 0/1/2/64.
-- `git.py`: the only place a process is started; never raises on git failure, only `Slow` when the hook's time limit passes.
+- `cli.py`: argparse entry point (`hook` goes to `hookinstall.py`; `--repo`, `--base`, `--json`, `--check`); exit codes 0/1/2/64.
+- `git.py`: starts git for everything except the fetch in `pulls.py`; never raises on git failure, only `Slow` when the hook's time limit passes.
 - `base.py`: finds the base branch and which worktrees are already merged into it.
 - `worktrees.py`: parses `git worktree list --porcelain -z`, realpath-normalised.
 - `changes.py`: per-worktree changes since the merge-base (committed, staged, unstaged, untracked; renames keyed by old path).
 - `ranges.py`: line ranges from `git diff -U0`, overlap checks.
 - `merge.py`: trial merges via `git merge-tree --write-tree`.
+- `check.py`: `--check`, the only place the user's command is started: on each side and on the merged tree of clean
+  pairs, in a temp folder. Called from `cli.py` only, never from `radar hook` or the Action: it executes other branches' code.
 - `ignore.py`: `.radarignore` patterns plus built-in defaults (`.claude-flow/`, `.swarm/`); `--no-ignore` turns it off.
 - `landed.py`: is the work in the base already, through other commits? Content evidence, only 100% counts.
 - `migrations.py`: two migrations with the same number.

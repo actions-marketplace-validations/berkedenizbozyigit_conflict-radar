@@ -29,8 +29,19 @@ def _shown_path(f) -> str:
     return f"{f.path} → {f.renamed_to}" if f.renamed_to else f.path
 
 
-def to_dict(r: Report) -> dict:
+def _check(c) -> dict:
+    def run(r):
+        return {"status": r.status, "exit_code": r.exit_code, "reason": r.reason, "output": r.output}
+
     return {
+        "command": c.command, "timeout": c.timeout,
+        "worktrees": [{"name": w.name, **run(w.run), "untracked": w.untracked} for w in c.worktrees],
+        "pairs": [{"a": p.a, "b": p.b, **run(p.run)} for p in c.pairs],
+    }
+
+
+def to_dict(r: Report) -> dict:
+    d = {
         "schema_version": SCHEMA_VERSION,
         "repo": r.repo,
         "base": {"ref": r.base_ref, "commit": r.base_commit},
@@ -63,6 +74,9 @@ def to_dict(r: Report) -> dict:
         "connectors": [{"name": c.name, "status": c.status, "error": c.error, "signals": c.signals}
                        for c in r.connectors],
     }
+    if r.check:
+        d["check"] = _check(r.check)
+    return d
 
 
 def _safe(s: str) -> str:
@@ -81,6 +95,21 @@ def _cols(rows: list[list[str]]) -> list[str]:
     rows = [[_safe(c) for c in row] for row in rows]
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]
     return ["  " + "  ".join([c.ljust(w) for c, w in zip(row, widths)] + [row[-1]]).rstrip() for row in rows]
+
+
+def _check_rows(c) -> list[str]:
+    def why(run):
+        code = f"(exit {run.exit_code})" if run.status in ("failed", "broken") else ""
+        return " ".join(filter(None, [run.reason, code]))
+
+    rows = [(w.run, [w.run.status, w.name, "  ".join(filter(None, [
+        why(w.run), f"{w.untracked} untracked files not included" if w.untracked else ""]))]) for w in c.worktrees]
+    rows += [(p.run, [p.run.status, f"{p.a} <> {p.b}", why(p.run)]) for p in c.pairs]
+    out = []
+    for (run, _), line in zip(rows, _cols([row for _, row in rows])):
+        useful = [l for l in (run.output or "").splitlines() if any(ch.isalnum() for ch in l)]
+        out += [line] + [f"      {_safe(l.strip())}" for l in useful[-4:]]
+    return out or ["  (no pair merges cleanly)"]
 
 
 def render_table(r: Report) -> str:
@@ -133,5 +162,10 @@ def render_table(r: Report) -> str:
     out += _cols(rows)
 
     counts = " · ".join(f"{r.count(s)} {s}" for s in STATUSES)
+    if r.check:
+        out += ["", f"CHECK  {_safe(r.check.command)}"] + _check_rows(r.check)
+        counts += f" · {r.check.count('broken')} broken"
+        if n := r.check.count("unknown"):
+            counts += f" · {n} pairs not proven"
     out += ["", f"{counts}  (exit {r.exit_code})"]
     return "\n".join(out) + "\n"

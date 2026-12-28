@@ -13,7 +13,7 @@ def parse_merge_tree(code: int, out: str, err: str = "") -> MergeResult:
         paths.append(fields[i])
         i += 1
     if code == 0:
-        return MergeResult("clean", {})
+        return MergeResult("clean", {}, tree=fields[0])
     if not paths:
         return MergeResult("unknown", {}, "merge-tree reported a conflict but listed no paths")
 

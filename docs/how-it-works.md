@@ -8,6 +8,7 @@ radar --repo /tmp/radar-demo   # path to any worktree of the repo
 radar --base release           # when radar picks the wrong merge target
 radar --json                   # machine-readable JSON (schema_version 1)
 radar --no-ignore              # show every path, .radarignore and defaults included
+radar --check "npm ci && npm test"  # also find clean merges that break
 ```
 
 For each worktree, radar collects the files changed since its merge-base with the base branch,
@@ -43,6 +44,40 @@ branch name.
 The table output escapes control characters in file names and git messages; the JSON
 output is ASCII-only. Untracked symlinks are never followed.
 
+## Clean merges that break: `--check`
+
+Two worktrees can merge cleanly and still break each other: one makes a parameter required, the
+other adds a call without it. `radar --check "<command>"` runs your command on each worktree alone,
+then on the merged tree of every pair that merges cleanly.
+
+**This executes code from every worktree.** It is off by default, and neither the Claude Code hook
+nor the GitHub Action uses it.
+
+- `broken`: both sides pass alone and the merged tree fails twice in a row.
+- `unknown`: nothing was proven. A side fails alone, the command timed out or could not run (exit
+  126 or 127), the merged tree failed once and then passed, or its git conflict is not in this
+  pair's rows (an ignored path, or a conflict with the base).
+- `passed`: the command passed on the merged tree.
+
+Pairs with a git conflict are not run. File rows and the merge order do not change; the results are
+in the CHECK section, and under `check` in the JSON.
+
+Runs happen one at a time, `--check-timeout` seconds each at most (default 300), and the same tree
+runs only once, except for the one retry. Each run gets a fresh temp folder that is deleted
+afterwards, also on Ctrl-C. Everything the
+command started is killed when it ends.
+
+Limits:
+
+- The folder holds tracked files only: no `.git`, no `node_modules`, `.venv` or `.env`. The command
+  must install what it needs.
+- Uncommitted edits to tracked files are included, untracked files are not; the output says how many
+  are missing. `git add` is enough to include them.
+- If the project is installed in editable mode, Python may import your checkout instead of the
+  merged tree, and the check passes wrongly. radar cannot detect this.
+- A worktree is not checked against a newer base branch.
+- Only Ctrl-C cleans up; a radar killed by another signal can leave its temp folder and the command behind.
+
 ## Ignoring paths: `.radarignore`
 
 Agent tools write their own state into worktrees (`.claude-flow/`, `.swarm/`). Those files are
@@ -77,8 +112,8 @@ To build a demo repo: `tests/make_fixture.sh [target-dir]` (default `/tmp/radar-
 ## Exit codes
 
 - `0`: no conflict and no unknown source.
-- `1`: at least one file is `conflict`.
-- `2`: no `conflict`, but at least one source is `unknown`.
+- `1`: at least one file is `conflict`, or with `--check` at least one pair is `broken`.
+- `2`: no `conflict` or `broken`, but at least one source or checked pair is `unknown`.
 - `64`: usage or setup error, e.g. bad argument, not a git repository, base ref not found, git < 2.38.
 
 `1` takes precedence over `2`: when there are both conflicts and unknowns, the exit code is `1`.

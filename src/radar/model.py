@@ -62,6 +62,7 @@ class MergeResult:
     status: str                     # clean | conflict | unknown
     conflicts: dict[str, str]       # path -> conflict type, e.g. "CONFLICT (contents)"
     error: str | None = None
+    tree: str | None = None         # id of the merged tree, only when clean
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,39 @@ class ConnectorResult:
 
 
 @dataclass(frozen=True)
+class CheckRun:
+    status: str                     # worktree: passed | failed | unknown; pair: passed | broken | unknown
+    exit_code: int | None = None
+    reason: str | None = None
+    output: str | None = None       # last lines, None when passed
+
+
+@dataclass(frozen=True)
+class CheckedWorktree:
+    name: str
+    run: CheckRun
+    untracked: int                  # files the snapshot does not contain
+
+
+@dataclass(frozen=True)
+class CheckedPair:
+    a: str
+    b: str
+    run: CheckRun
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    command: str
+    timeout: int
+    worktrees: list[CheckedWorktree]  # only those in at least one clean pair
+    pairs: list[CheckedPair]          # without the pairs already reported as a git conflict
+
+    def count(self, status: str) -> int:
+        return sum(p.run.status == status for p in self.pairs)
+
+
+@dataclass(frozen=True)
 class Report:
     repo: str
     base_ref: str
@@ -124,15 +158,17 @@ class Report:
     rules: list[str]
     connectors: list[ConnectorResult]
     ignore: tuple[str, ...] = ()    # patterns in effect, defaults first
+    check: CheckResult | None = None  # only with --check
 
     def count(self, status: str) -> int:
         return sum(f.status == status for f in self.files)
 
     @property
     def exit_code(self) -> int:
-        if self.count("conflict"):
+        if self.count("conflict") or self.check and self.check.count("broken"):
             return 1
         if (self.count("unknown")
+                or self.check and self.check.count("unknown")
                 or any(w.status != "ok" for w in self.worktrees)
                 or any(c.status != "ok" for c in self.connectors)):
             return 2

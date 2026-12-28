@@ -1,4 +1,4 @@
-"""The only place radar starts a process."""
+"""Runs git for radar (`pulls.py` does its own fetch)."""
 import os
 import re
 import subprocess
@@ -38,14 +38,14 @@ def _env() -> dict:
     }
 
 
-def run(args: list[str], cwd: str, stdin: str = "") -> GitResult:
+def run(args: list[str], cwd: str, stdin: str = "", env: dict | None = None) -> GitResult:
     """Never raises on git failure: callers turn failures into `unknown`. Raises Slow past the deadline."""
     left = None if deadline is None else deadline - time.monotonic()
     if left is not None and left <= 0:
         raise Slow
     try:
         p = subprocess.run(
-            ["git", *args], cwd=cwd, env=_env(), input=stdin, capture_output=True,
+            ["git", *args], cwd=cwd, env={**_env(), **(env or {})}, input=stdin, capture_output=True,
             encoding="utf-8", errors="replace", timeout=left,
         )
     except subprocess.TimeoutExpired:

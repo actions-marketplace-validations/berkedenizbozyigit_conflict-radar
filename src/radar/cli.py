@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import json
 import sys
 
@@ -27,7 +28,7 @@ def main(argv=None) -> int:
         prog="radar",
         description="Pre-merge conflict radar for parallel git worktrees. Read-only.",
         epilog="`radar hook --help`: warn Claude Code before it edits contested lines. "
-               "exit codes: 0 no conflict, 1 conflict, 2 unknown (unreadable source), 64 usage/setup error",
+               "exit codes: 0 no conflict, 1 conflict or broken pair, 2 unknown (unreadable source), 64 usage/setup error",
     )
     p.add_argument("--repo", default=".", help="any worktree of the repository (default: .)")
     p.add_argument("--base", help="branch the worktrees merge into (default: `git config radar.base`, "
@@ -36,14 +37,25 @@ def main(argv=None) -> int:
     p.add_argument("--no-ignore", action="store_true",
                    help="show every changed path: no .radarignore, no built-in defaults, "
                         "and worktrees whose work is already in the base are compared too")
+    p.add_argument("--check", metavar="COMMAND",
+                   help="also run COMMAND on each worktree and on each pair that merges cleanly, in temporary copies, "
+                        "to find pairs that break each other. This executes code from every worktree")
+    p.add_argument("--check-timeout", type=int, metavar="SECONDS", help="time limit for one run of COMMAND (default: 300)")
     p.add_argument("--version", action="version", version=f"radar {__version__}")
     try:
         args = p.parse_args(argv)
+        if args.check is not None and not args.check.strip():
+            p.error("--check needs a command")
+        if args.check_timeout is not None and (args.check is None or args.check_timeout <= 0):
+            p.error("--check-timeout needs --check and a number of seconds above 0")
     except SystemExit as e:  # --help/--version/usage errors: return instead of exiting the caller
         return e.code if isinstance(e.code, int) else 0
 
     try:
         report = scan(args.repo, args.base, use_ignore=not args.no_ignore)
+        if args.check:
+            from radar.check import check  # not loaded for a normal scan
+            report = dataclasses.replace(report, check=check(report, args.check, args.check_timeout or 300))
     except ScanError as e:
         print(f"radar: {_safe(str(e))}", file=sys.stderr)  # may echo paths and git stderr
         return EXIT_USAGE
