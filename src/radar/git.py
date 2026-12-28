@@ -2,10 +2,16 @@
 import os
 import re
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 MIN_VERSION = (2, 38)  # merge-tree --write-tree
+deadline: float | None = None  # time.monotonic() value set by `radar hook`; None = no limit
+
+
+class Slow(Exception):
+    """The deadline passed: unlike a git failure this ends the whole run."""
 
 
 @dataclass(frozen=True)
@@ -33,12 +39,17 @@ def _env() -> dict:
 
 
 def run(args: list[str], cwd: str, stdin: str = "") -> GitResult:
-    """Never raises on git failure: callers turn failures into `unknown`."""
+    """Never raises on git failure: callers turn failures into `unknown`. Raises Slow past the deadline."""
+    left = None if deadline is None else deadline - time.monotonic()
+    if left is not None and left <= 0:
+        raise Slow
     try:
         p = subprocess.run(
             ["git", *args], cwd=cwd, env=_env(), input=stdin, capture_output=True,
-            encoding="utf-8", errors="replace",
+            encoding="utf-8", errors="replace", timeout=left,
         )
+    except subprocess.TimeoutExpired:
+        raise Slow from None
     except OSError as e:  # git missing, cwd gone
         return GitResult(127, "", str(e))
     return GitResult(p.returncode, p.stdout, p.stderr)

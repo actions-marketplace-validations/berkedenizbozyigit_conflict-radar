@@ -4,11 +4,13 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from gitfixture import ENV, add_worktree, commit_all, edit_line, git, git_version, lines, make_demo, make_repo, write
+from radar import git as git_module
 from radar import hook, hookinstall
 
 LOGIN = 'router.post("/login", (_req, res) => res.json({ ok: true }));\n'
@@ -69,6 +71,22 @@ class Demo(Base):
         self.demo = make_demo(self.tmp)
         self.auth = os.path.join(self.demo, ".worktrees", "auth")
         self.l = lambda n: f'router.post("/auth/{n}", (_req, res) => res.json({{ auth: {n} }}));\n'
+
+    def test_a_slow_git_is_given_up_before_the_agent_tool_kills_the_hook(self):
+        slow = os.path.join(self.tmp, "slow")
+        os.mkdir(slow)
+        with open(os.path.join(slow, "git"), "w") as fh:
+            fh.write("#!/bin/sh\nexec sleep 20\n")
+        os.chmod(os.path.join(slow, "git"), 0o755)
+        start = time.monotonic()
+        with mock.patch.dict(os.environ, PATH=slow + os.pathsep + os.environ["PATH"]), mock.patch.object(hook, "BUDGET", 0.3):
+            out = self.pre("Bash", self.auth, command="node build.js")
+            again = self.pre("Bash", self.auth, command="node build.js")
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIn("overlaps for this call are unknown", out["systemMessage"])
+        self.assertEqual(again, out)  # each skipped check is said: unknown is never safe
+        self.assertEqual([e["decision"] for e in self.log()], ["slow", "slow"])
+        self.assertIsNone(git_module.deadline)  # only the hook has a limit
 
     def test_edit_is_held_once_then_passes_with_facts_then_silence(self):
         args = (self.auth, "src/routes.ts", self.l(52), self.l(52) + LOGIN)

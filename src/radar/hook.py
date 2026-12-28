@@ -42,6 +42,7 @@ MAX_LISTED = 5               # files named in one message
 MAX_LOG = 5 << 20
 MAX_CACHE = 2000
 KEEP_STATE = 7 * 86400
+BUDGET = 8                   # seconds for git; Claude Code kills the hook at 10 (hookinstall.py), and then nobody is told
 
 
 # --- state and log (outside every repo: radar stays read-only there) ----------------------
@@ -565,9 +566,14 @@ def main(stdin=None, stdout=None) -> int:
     event = {}
     try:
         event = json.loads(stdin.read())
+        git.deadline = time.monotonic() + BUDGET
         out = handle(event)
         if out:
             json.dump(out, stdout)
+    except git.Slow:
+        with contextlib.suppress(Exception):
+            json.dump({"systemMessage": f"radar: git took longer than {BUDGET} s, overlaps for this call are unknown."}, stdout)
+            log({"session": event.get("session_id"), "event": event.get("hook_event_name"), "decision": "slow"})
     except Exception as e:  # fail open, never silently
         with contextlib.suppress(Exception):
             text = re.sub(r"\s+", " ", f"{type(e).__name__}: {e}")[:300]
@@ -577,4 +583,6 @@ def main(stdin=None, stdout=None) -> int:
             if first:
                 json.dump({"systemMessage": f"radar hook failed and is not checking edits ({text}). "
                                             f"Log: {os.path.join(state_dir(), 'hook.jsonl')}"}, stdout)
+    finally:
+        git.deadline = None
     return 0
