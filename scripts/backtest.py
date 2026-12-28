@@ -6,11 +6,18 @@ sides already committed a change to a conflicting file (the first moment radar c
 Squash and rebase merges leave no merge commit, so they are not counted.
 
 usage: backtest.py <repo> [<repo> ...]     needs git >= 2.38, Python >= 3.9
+
+--check "<command>" also asks: which merges that git accepted broke the code? It runs the command on both sides
+and on the merged tree of the newest clean merges (--last N, default 20), like `radar --check`. This executes
+old code of that repo. It needs a clone of conflict-radar, not only this file, and Python >= 3.11.
 """
+import argparse
 import subprocess
 import sys
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from statistics import median
 
 LIMIT = 1000  # newest merges per repo
@@ -44,11 +51,66 @@ def replay(repo, sha, a, b, when):
     return "conflict", files, (max(0, when - min(starts)) / 3600 if starts else None)
 
 
-def main(repos):
-    if not repos:
+def check(repo, merges, command):
+    """merges: (sha, a, b, when), all clean, newest first."""
+    import tempfile
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    try:
+        from radar.check import _blame, _delete, _execute, _merged, _unknown, _unpack
+        from radar.report import _safe
+    except ImportError:
+        sys.exit("--check needs a clone of conflict-radar, not only backtest.py")
+
+    git_dir = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")[1].rstrip("\n")
+    root, ran, results = tempfile.mkdtemp(prefix="radar-backtest-"), {}, []
+
+    def run(tree):
+        folder = tempfile.mkdtemp(dir=root)
+        try:
+            error = _unpack(git_dir, tree, folder)
+            return _unknown(error) if error else _execute(command, folder, 300)
+        finally:
+            _delete(folder)
+
+    def once(tree):
+        if tree not in ran:  # the merged tree is often a side of the next merge
+            ran[tree] = run(tree)
+        return ran[tree]
+
+    try:
+        for i, (sha, a, b, when) in enumerate(merges, 1):
+            print(f"  check {i}/{len(merges)} {sha[:9]}", file=sys.stderr, flush=True)
+            sides = [(name, once(git(repo, "rev-parse", f"{rev}^{{tree}}")[1].strip())) for name, rev in (("first side", a), ("second side", b))]
+            why = _blame(sides)
+            if why:
+                r = _unknown(why)
+            else:
+                # Not the merge commit's own tree: whoever merged may have repaired it there.
+                tree = git(repo, "merge-tree", "--write-tree", "--no-messages", a, b)[1].strip()
+                r = _merged(once(tree), lambda: run(tree))
+            results.append(r)
+            title = _safe(git(repo, "log", "-1", "--format=%s", sha)[1].strip())
+            print(f"    {r.status:8}{sha[:9]}  {time.strftime('%Y-%m-%d', time.gmtime(when))}  {title}", flush=True)
+            if r.status == "unknown":
+                print(f"              {_safe(r.reason)}")
+            output = next((s.output for _, s in sides if s.output), None) or r.output or ""
+            for line in [l for l in output.splitlines() if any(c.isalnum() for c in l)][-4:]:
+                print(f"              {_safe(line.strip())}")
+    finally:
+        _delete(root)
+    return Counter(r.status for r in results)
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("repos", nargs="*", metavar="repo")
+    p.add_argument("--check", metavar="COMMAND")
+    p.add_argument("--last", type=int, default=20, metavar="N")
+    args = p.parse_args(argv)
+    if not args.repos:
         print(__doc__)
         return 64
-    for repo in repos:
+    for repo in args.repos:
         code, out, err = git(repo, "log", "--all", "--merges", f"-{LIMIT}", "--format=%H %ct %P")
         print(f"\n== {repo}")
         if code:
@@ -57,7 +119,8 @@ def main(repos):
         merges = [l.split() for l in out.splitlines()]
         merges = [(m[0], m[2], m[3], int(m[1])) for m in merges if len(m) == 4]
         with ThreadPoolExecutor(8) as pool:
-            res = [r for r in pool.map(lambda m: replay(repo, *m), merges) if r]
+            replayed = [(m, r) for m, r in zip(merges, pool.map(lambda m: replay(repo, *m), merges)) if r]
+        res = [r for _, r in replayed]
         kinds = Counter(r[0] for r in res)
         n = len(res)
         wt = git(repo, "worktree", "list")[1].count("\n")
@@ -76,6 +139,15 @@ def main(repos):
             print("  files that conflicted most:")
             for f, c in top:
                 print(f"    {c:4}  {f}")
+        if args.check:
+            clean = [m for m, r in replayed if r[0] in ("shared", "apart")]
+            todo = clean[:max(0, args.last)]
+            print("  clean merges, newest first:")
+            found = check(repo, todo, args.check)
+            print(f"  clean merges checked: {len(todo)} of {len(clean)}")
+            for key, text in (("broken", "broken: both sides pass, the merge fails twice"), ("passed", "passed"),
+                              ("unknown", "unknown: a side fails alone, or no clear answer")):
+                print(f"    {found[key]:4}  {100 * found[key] / max(1, len(todo)):3.0f}%  {text}")
     return 0
 
 
