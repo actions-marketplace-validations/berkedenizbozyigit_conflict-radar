@@ -191,6 +191,61 @@ class Cases(Base):
         edit_line(self.b, "f.txt", 15, "theirs")
         self.assertTrue(self.held(self.edit(self.a, "f.txt", "line 15\n", "x\n")))
 
+    def test_the_same_change_on_both_sides_is_no_conflict(self):
+        edit_line(self.b, "f.txt", 10, "same")
+        write(self.b, "new.txt", "n\n")
+        self.assertIsNone(self.edit(self.a, "f.txt", "line 10\n", "same\n"))
+        self.assertIsNone(self.pre("Write", self.a, file_path=os.path.join(self.a, "new.txt"), content="n\n"))
+        self.assertEqual([(e["decision"], e.get("clean")) for e in self.log()], [("allow", 1), ("allow", 1)])
+        self.assertTrue(self.held(self.edit(self.a, "f.txt", "line 10\n", "other\n")))
+        self.assertTrue(self.held(self.pre("Write", self.a, file_path=os.path.join(self.a, "new.txt"), content="m\n")))
+
+    def test_a_copy_through_bash_is_no_conflict_until_it_differs(self):
+        edit_line(self.b, "f.txt", 10, "same")
+        write(self.b, "new.txt", "n\n")
+        commit_all(self.b, "b")
+        copy = f"cp {self.b}/*.txt . && sed -i.bak 's/line 17/mine/' f.txt"  # the copy plus a change of its own
+        self.assertEqual(self.bash(self.a, "bash copy.sh", run=copy), (None, None))
+        self.assertEqual(self.log()[-1]["clean"], 2)
+        _, post = self.bash(self.a, "bash fix.sh", run="sed -i.bak s/same/other/ f.txt")
+        self.assertIn("f.txt, line 10", self.text(post))
+        self.assertNotIn("new.txt", self.text(post))
+
+    def test_a_copy_from_a_deleted_worktree_folder_is_no_conflict(self):
+        edit_line(self.b, "f.txt", 10, "same")
+        commit_all(self.b, "b")
+        subprocess.run(["rm", "-rf", self.b], check=True)
+        self.assertIsNone(self.edit(self.a, "f.txt", "line 10\n", "same\n"))
+
+    def test_line_endings_changed_on_one_side_still_warn(self):
+        crlf = lines(20).replace("\n", "\r\n")
+        write(self.repo, "w.txt", crlf.encode())
+        commit_all(self.repo, "w")
+        for d in (self.a, self.b):
+            git(d, "merge", "-q", "main")
+        write(self.b, "w.txt", crlf.replace("line 3\r", "theirs\r").encode())
+        self.assertTrue(self.held(self.pre("Write", self.a, file_path=os.path.join(self.a, "w.txt"), content=lines(20))))
+
+    def test_a_trial_merge_that_fails_still_warns(self):
+        edit_line(self.b, "f.txt", 10, "same")
+        real = git_module.run
+        broken = lambda args, *a, **kw: git_module.GitResult(255, "", "boom") if args[0] == "merge-file" else real(args, *a, **kw)
+        with mock.patch.object(git_module, "run", broken):
+            self.assertTrue(self.held(self.edit(self.a, "f.txt", "line 10\n", "same\n")))
+
+    def test_bash_reports_the_same_lines_once(self):
+        edit_line(self.b, "f.txt", 3, "theirs")
+        edit_line(self.b, "f.txt", 15, "theirs")
+        go = lambda n, text: self.bash(self.a, "bash x.sh", run=f"sed -i.bak '{n}s/.*/{text}/' f.txt")[1]
+        self.assertIn("line 3 ", self.text(go(3, "one")))
+        self.assertIsNone(go(3, "two"))
+        self.assertIn("line 15 ", self.text(go(15, "one")))
+
+    def test_an_edit_held_and_then_made_through_bash_is_reported(self):
+        edit_line(self.b, "f.txt", 3, "theirs")
+        self.assertTrue(self.held(self.edit(self.a, "f.txt", "line 3\n", "x\n")))
+        self.assertIn("will conflict", self.text(self.bash(self.a, "bash x.sh", run="sed -i.bak '3s/.*/x/' f.txt")[1]))
+
     def test_replace_all_checks_every_place(self):
         edit_line(self.b, "f.txt", 19, "theirs")
         self.assertTrue(self.held(self.edit(self.a, "f.txt", "line 1", "row 1", replace_all=True)))

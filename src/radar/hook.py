@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 
@@ -110,6 +111,10 @@ def session(event: dict):
 
 def _memo(told: dict, repo, other, path: str) -> dict:
     return told.setdefault(_slug(repo.me.path, other.wt.path, path), {"known": [], "repeat": False, "nearby": False})
+
+
+def _told(known: list[Span], hit: list[Span], mine: list[Span]) -> bool:
+    return all(covered(t, known) or any(covered(s, known) for s in mine if touches(s, t)) for t in hit)
 
 
 # --- git facts --------------------------------------------------------------------------
@@ -219,6 +224,21 @@ class Repo:
             return created(len(ls) if ls is not None else END)
         return None
 
+    def merges(self, o: Other, path: str, d: FileDiff, mine: bytes | None) -> bool:
+        """Overlapping lines can still say the same (a copied change). Git merges this file as it would be; False when not known."""
+        base_id = self._blobs.get((o.merge_base, path))  # "" = the merge base has no such file
+        if d.kind == "deleted" or mine is None or base_id is None:
+            return False
+        theirs = git.blob(f"{o.wt.head}:{path}", self.me.path) if o.gone else read_bytes(os.path.join(o.wt.path, path))
+        base = git.blob(base_id, self.me.path) if base_id else b""
+        if theirs is None or base is None:
+            return False
+        with tempfile.TemporaryDirectory(prefix="radar-") as tmp:
+            for name, data in (("mine", mine), ("base", base), ("theirs", theirs)):
+                with open(os.path.join(tmp, name), "wb") as fh:
+                    fh.write(data)
+            return git.run(["merge-file", "-p", "-q", "mine", "base", "theirs"], tmp).ok
+
     def uncommitted(self, o: Other, path: str) -> bool:
         if o.gone:
             return False
@@ -280,34 +300,36 @@ def _split(data: bytes) -> list[bytes]:
     return ls[:-1] if ls[-1] == b"" else ls
 
 
-def read_lines(path: str) -> list[bytes] | None:
+def read_bytes(path: str) -> bytes | None:
     """None when missing, not a regular file, or too big to compare by line."""
     try:
         if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > MAX_FILE:
             return None
         with open(path, "rb") as fh:
-            return _split(fh.read())
+            return fh.read()
     except OSError:
         return None
 
 
-def planned_spans(tool: str, ti: dict, path: str) -> list[Span]:
-    """Lines (in the file as it is now) that a file tool is about to change."""
-    before = read_lines(path)
-    if before is None or tool == "NotebookEdit":
-        return [(1, END)]
-    if tool == "Write":
-        after = _split(ti.get("content", "").encode())
-    else:
-        with open(path, "rb") as fh:
-            data = fh.read()
+def read_lines(path: str) -> list[bytes] | None:
+    data = read_bytes(path)
+    return None if data is None else _split(data)
+
+
+def planned(tool: str, ti: dict, path: str) -> tuple[list[Span], bytes | None]:
+    """Lines (in the file as it is now) that a file tool is about to change, and the new content when known."""
+    data = read_bytes(path)
+    after = ti.get("content", "").encode() if tool == "Write" and not os.path.islink(path) else None
+    if data is None or tool == "NotebookEdit":
+        return [(1, END)], after
+    if tool == "Edit":
         old, new = ti.get("old_string", "").encode(), ti.get("new_string", "").encode()
         if old and old not in data and b"\r\n" in data:
             old, new = old.replace(b"\n", b"\r\n"), new.replace(b"\n", b"\r\n")
         if not old or old not in data:
-            return []  # the tool itself will reject this edit
-        after = _split(data.replace(old, new, -1 if ti.get("replace_all") else 1))
-    return [b for b, _ in changed_spans(before, after)]
+            return [], None  # the tool itself will reject this edit
+        after = data.replace(old, new, -1 if ti.get("replace_all") else 1)
+    return [b for b, _ in changed_spans(_split(data), _split(after))], after
 
 
 # --- messages: facts, not orders (orders read like a prompt injection) ------------------
@@ -355,7 +377,7 @@ def pre_file(event: dict, note: dict) -> dict | None:
     theirs = [(o, d) for o, d in zip(repo.others, git.parallel(lambda o: repo.their_diff(o, path), repo.others)) if d and d.hunks]
     if not theirs:
         return _unreadable(event, repo, note)
-    spans = planned_spans(tool, ti, full)
+    spans, after = planned(tool, ti, full)
     if not spans:
         return None
 
@@ -365,13 +387,16 @@ def pre_file(event: dict, note: dict) -> dict | None:
             mine = repo.my_diff(o, path)
             targets = [to_base(s, mine.hunks) if mine.hunks else s for s in spans]
             hit = [t for t in d.old_spans if any(touches(s, t) for s in targets)]
+            if hit and repo.merges(o, path, d, after):
+                note["clean"] = note.get("clean", 0) + 1
+                continue
             memo = _memo(told, repo, o, path)
             known = [tuple(s) for s in memo["known"]]
             if not hit:
                 if not memo["nearby"] and not known:
                     memo["nearby"] = True
                     nearby.append((o, path, d, mine, d.old_spans))
-            elif all(covered(t, known) or any(covered(s, known) for s in targets if touches(s, t)) for t in hit):
+            elif _told(known, hit, targets):
                 if memo["repeat"]:
                     memo["repeat"] = False
                     repeat.append((o, path, d, mine, hit))
@@ -466,6 +491,7 @@ def post_bash(event: dict, note: dict) -> dict | None:
         return None
     note["worktree"] = repo.me.name
     changed: dict[str, list[Span]] = {}
+    clean: list[str] = []
     for p, was in before.items():
         full = os.path.join(repo.me.path, p)
         if _stamp(full) == was["stamp"]:
@@ -491,21 +517,32 @@ def post_bash(event: dict, note: dict) -> dict | None:
             mine = repo.my_diff(o, path)  # only what is still different from the merge base can conflict
             new = [h for h in mine.hunks if any(touches(h.new, s) for s in spans)]
             hit = [t for t in d.old_spans if any(touches(h.old, t) for h in new)]
-            if hit:
-                out.append((o, path, d, mine, hit, [h.new for h in new]))
+            if hit and repo.merges(o, path, d, read_bytes(os.path.join(repo.me.path, path))):
+                clean.append(path)
+            elif hit:
+                out.append((o, path, d, mine, hit, new))
         return out
 
     found = [f for fs in git.parallel(check, changed.items()) for f in fs]
+    if clean:
+        note["clean"] = len(clean)
     if not found:
         return None
+    fresh = []
     with session(event) as told:
-        for o, path, _, _, hit, _ in found:
+        for f in found:
+            o, path, _, _, hit, new = f
             memo = _memo(told, repo, o, path)
-            memo["known"], memo["repeat"] = merge_spans([*(tuple(s) for s in memo["known"]), *hit]), False
-    note.update(decision="report", path=sorted({f[1] for f in found})[:MAX_LISTED])
-    facts = [f"{_what(repo, o, path, d, mine, hit)}, and the command changed {fmt(new)}"
-             for o, path, d, mine, hit, new in found[:MAX_LISTED]]
-    more = f" (and {len(found) - MAX_LISTED} more)" if len(found) > MAX_LISTED else ""
+            known = [tuple(s) for s in memo["known"]]
+            if memo["repeat"] or not _told(known, hit, [h.old for h in new]):  # repeat: held, now it did land
+                fresh.append(f)
+            memo["known"], memo["repeat"] = merge_spans([*known, *hit]), False
+    if not fresh:
+        return None
+    note.update(decision="report", path=sorted({f[1] for f in fresh})[:MAX_LISTED])
+    facts = [f"{_what(repo, o, path, d, mine, hit)}, and the command changed {fmt([h.new for h in new])}"
+             for o, path, d, mine, hit, new in fresh[:MAX_LISTED]]
+    more = f" (and {len(fresh) - MAX_LISTED} more)" if len(fresh) > MAX_LISTED else ""
     return _emit(event, additionalContext=f"Conflict radar: {'; '.join(facts)}{more}. "
                                           "The branches will conflict there when merged.")
 

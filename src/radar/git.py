@@ -38,21 +38,32 @@ def _env() -> dict:
     }
 
 
-def run(args: list[str], cwd: str, stdin: str = "", env: dict | None = None) -> GitResult:
-    """Never raises on git failure: callers turn failures into `unknown`. Raises Slow past the deadline."""
+def _start(args: list[str], cwd: str, env: dict | None = None, **kw) -> subprocess.CompletedProcess:
     left = None if deadline is None else deadline - time.monotonic()
     if left is not None and left <= 0:
         raise Slow
     try:
-        p = subprocess.run(
-            ["git", *args], cwd=cwd, env={**_env(), **(env or {})}, input=stdin, capture_output=True,
-            encoding="utf-8", errors="replace", timeout=left,
-        )
+        return subprocess.run(["git", *args], cwd=cwd, env={**_env(), **(env or {})}, capture_output=True, timeout=left, **kw)
     except subprocess.TimeoutExpired:
         raise Slow from None
+
+
+def run(args: list[str], cwd: str, stdin: str = "", env: dict | None = None) -> GitResult:
+    """Never raises on git failure: callers turn failures into `unknown`. Raises Slow past the deadline."""
+    try:
+        p = _start(args, cwd, env, input=stdin, encoding="utf-8", errors="replace")
     except OSError as e:  # git missing, cwd gone
         return GitResult(127, "", str(e))
     return GitResult(p.returncode, p.stdout, p.stderr)
+
+
+def blob(name: str, cwd: str) -> bytes | None:
+    """File content byte for byte: run() decodes it and turns CRLF into LF. None when it cannot be read."""
+    try:
+        p = _start(["cat-file", "blob", name], cwd, stdin=subprocess.DEVNULL)
+    except OSError:
+        return None
+    return None if p.returncode else p.stdout
 
 
 def version(cwd: str) -> tuple[int, int] | None:
