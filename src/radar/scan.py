@@ -37,14 +37,17 @@ def _filter_merge(merge: MergeResult, hidden) -> MergeResult:
 
 
 def _join(pairs: list[PairResult], extra: list[PairResult]) -> list[PairResult]:
-    """Add findings to the pair they belong to: one PairResult per two names, one row per path."""
-    out = {(p.a, p.b): p for p in pairs}
+    """Add findings to the pair they belong to: one row per path. Two pairs can have the same names: the
+    base, and a worktree on the base branch with uncommitted work. Both stay."""
+    out = list(pairs)
     for e in extra:
-        key = (e.a, e.b)
-        have = out.get(key)
+        i = next((i for i, p in enumerate(out) if (p.a, p.b) == (e.a, e.b)), None)
+        if i is None:
+            out.append(e)
+            continue
         new = {f.path for f in e.files}
-        out[key] = dataclasses.replace(have, files=e.files + [f for f in have.files if f.path not in new]) if have else e
-    return list(out.values())
+        out[i] = dataclasses.replace(out[i], files=e.files + [f for f in out[i].files if f.path not in new])
+    return out
 
 
 def assemble(repo, base_ref, base_commit, worktrees: list[WorktreeChanges], merge_fn,

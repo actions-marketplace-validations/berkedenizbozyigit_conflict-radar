@@ -113,9 +113,11 @@ def check(report: Report, command: str, timeout: int) -> CheckResult:
     if name in {w.name for w in worktrees}:  # the base branch is checked out and has uncommitted work
         name += " (base)"
     base = WorktreeChanges(name=name, path=report.repo, branch=report.base_ref, head=report.base_commit, rev=report.base_commit)
-    couples = [(w, base) for w in worktrees if w.merge_base != report.base_commit and (w.name, report.base_ref) not in reported]
-    couples += [(a, b) for a, b in combinations(worktrees, 2) if (a.name, b.name) not in reported]
+    couples = [(w, base) for w in worktrees if w.merge_base != report.base_commit] + list(combinations(worktrees, 2))
     merges = {(a.name, b.name): trial_merge(report.repo, a.rev, b.rev) for a, b in couples}
+    # `reported` alone is not enough: the base and a worktree on the base branch have the same name there.
+    known = [(a, b) for a, b in couples if merges[a.name, b.name].status == "conflict" and (a.name, b.branch if b is base else b.name) in reported]
+    couples = [c for c in couples if c not in known]
     needed = {n for pair, m in merges.items() if m.status == "clean" for n in pair}
 
     trees, plan = {}, {}  # plan: tree id -> what to call its run; the same tree never runs twice, except for the one retry
@@ -161,7 +163,7 @@ def check(report: Report, command: str, timeout: int) -> CheckResult:
                 tree = trees[w.name]
                 sides[w.name] = once(tree.out.strip()) if tree.ok else _unknown(tree.err_line)
                 checked.append(CheckedWorktree(w.name, sides[w.name], sum(f.source == "untracked" for f in w.files.values())))
-        pairs, with_base = [], {a: "conflict" for a, b in reported if b == report.base_ref}
+        pairs, with_base = [], {a.name: "conflict" for a, b in known if b is base}
         for a, b in couples:
             m = merges[a.name, b.name]
             if m.status == "unknown":

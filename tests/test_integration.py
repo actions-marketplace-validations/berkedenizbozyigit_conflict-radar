@@ -449,6 +449,22 @@ class SameName(Base):
         _, d = self.scan_json(self.repo)
         self.assertEqual([(p["a"], p["b"]) for p in d["pairs"] if any(f["status"] == "conflict" for f in p["files"])], [(d1, "main")])
 
+    def test_base_branch_in_a_linked_worktree(self):
+        """That worktree and the base are both called main; its uncommitted edits must not hide a conflict with the base."""
+        git(self.repo, "switch", "-q", "-c", "agent-a")
+        edit_line(self.repo, "f.txt", 3, "a")
+        commit_all(self.repo, "a")
+        linked = os.path.join(self.tmp, "linked")
+        git(self.repo, "worktree", "add", "-q", linked, "main")
+        edit_line(linked, "f.txt", 3, "main")
+        commit_all(linked, "main")
+        self.assertEqual(run_cli("--repo", self.repo)[0], 1)
+        write(linked, "README", "uncommitted\n")
+        code, d = self.scan_json(self.repo)
+        self.assertEqual(code, 1, "the conflict with main was dropped")
+        self.assertEqual([(p["a"], p["b"], p["merge"]) for p in d["pairs"]], [("agent-a", "main", "conflict"), ("agent-a", "main", "clean")])
+        self.assertEqual(d["merge_order"][0]["base_conflicts"], ["f.txt"])
+
     def test_merge_order_points_to_the_other_worktree(self):
         d1, d2 = self.detached("d1", 3), self.detached("d2", 3)
         _, d = self.scan_json(self.repo)

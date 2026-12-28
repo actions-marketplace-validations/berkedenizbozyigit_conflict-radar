@@ -401,6 +401,20 @@ class BehindTheBase(Base):
         self.assertEqual(self.verdicts(check), [("agent-a", "main (base)", "passed"), ("main", "agent-a", "passed")])
 
 
+    def test_conflict_with_uncommitted_work_on_main_does_not_skip_the_base(self):
+        repo = make_repo(self.tmp, {"f.txt": lines(5)})
+        git(repo, "switch", "-q", "-c", "agent-a")
+        edit_line(repo, "f.txt", 3, "a")
+        commit_all(repo, "a")
+        linked = os.path.join(self.tmp, "linked")  # not the first worktree: the pair is (agent-a, main) for both mains
+        git(repo, "worktree", "add", "-q", linked, "main")
+        self.main_moves(linked, {"m.txt": "x\n"})
+        edit_line(linked, "f.txt", 3, "uncommitted")
+        code, check = self.check(repo, "true")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.verdicts(check), [("agent-a", "main (base)", "passed")])
+
+
 class Progress(Base):
     def test_one_line_per_run_on_stderr(self):
         repo, _, _ = self.plain_repo()
