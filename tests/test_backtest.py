@@ -58,6 +58,23 @@ class Check(unittest.TestCase):
         self.assertIn("clean merges checked: 1 of 2", "\n".join(out))
         self.assertEqual(len(self.log.read_text().splitlines()), 3)
 
+    def test_merges_of_other_branches_are_counted_but_never_run(self):
+        self.merge("mine")
+        git(self.repo, "switch", "-q", "-c", "fetched")  # e.g. somebody else's branch
+        git(self.repo, "switch", "-q", "-c", "theirs")
+        write(self.repo, "theirs.txt", "x\n")
+        commit_all(self.repo, "theirs")
+        git(self.repo, "switch", "-q", "fetched")
+        write(self.repo, "other.txt", "x\n")
+        commit_all(self.repo, "other")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "merge theirs", "theirs")
+        git(self.repo, "switch", "-q", "main")
+        code, out, err = self.run_it("--check", f"ls >> {shlex.quote(str(self.log))}", self.repo)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("theirs.txt", self.log.read_text())
+        self.assertIn("parallel merges: 2", out)
+        self.assertIn("clean merges checked: 1 of 1", "\n".join(out))
+
     def test_without_check_nothing_runs(self):  # a guard
         self.merge("one")
         code, out, _ = self.run_it(self.repo)

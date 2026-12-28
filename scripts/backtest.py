@@ -9,7 +9,8 @@ usage: backtest.py <repo> [<repo> ...]     needs git >= 2.38, Python >= 3.9
 
 --check "<command>" also asks: which merges that git accepted broke the code? It runs the command on both sides
 and on the merged tree of the newest clean merges (--last N, default 20), like `radar --check`. This executes
-old code of that repo. It needs a clone of conflict-radar, not only this file, and Python >= 3.11.
+old code of that repo, without a sandbox. Only merges in the history of the checked-out branch are run, not those
+of other branches you fetched. It needs a clone of conflict-radar, not only this file, and Python >= 3.11.
 """
 import argparse
 import subprocess
@@ -140,9 +141,11 @@ def main(argv):
             for f, c in top:
                 print(f"    {c:4}  {f}")
         if args.check:
-            clean = [m for m, r in replayed if r[0] in ("shared", "apart")]
+            # The replay above only reads, so it covers every ref. Running code is limited to what this branch already has.
+            mine = set(git(repo, "rev-list", "--merges", "HEAD")[1].split())
+            clean = [m for m, r in replayed if r[0] in ("shared", "apart") and m[0] in mine]
             todo = clean[:max(0, args.last)]
-            print("  clean merges, newest first:")
+            print("  clean merges of the checked-out branch, newest first:")
             found = check(repo, todo, args.check)
             print(f"  clean merges checked: {len(todo)} of {len(clean)}")
             for key, text in (("broken", "broken: both sides pass, the merge fails twice"), ("passed", "passed"),
