@@ -32,9 +32,8 @@ class FileDiff:
         return [h.old for h in self.hunks]
 
 
-def _span(start: str, count: str | None) -> Span:
-    s, n = int(start), 1 if count is None else int(count)
-    return (s + 1, s + 1) if n == 0 else (s, s + n)  # git names the line *before* an empty side
+def _start(start: str, count: str | None) -> int:
+    return int(start) + (count == "0")  # git names the line *before* an empty side
 
 
 def _header_path(line: str) -> str | None:
@@ -47,11 +46,26 @@ def _header_path(line: str) -> str | None:
 
 
 def parse_diff(text: str) -> dict[str, FileDiff]:
-    """`git -c core.quotePath=false diff -U0 --no-renames` -> path -> FileDiff."""
+    """`git -c core.quotePath=false diff -U1 --no-renames` -> path -> FileDiff.
+
+    Not -U0: then git first cuts off the equal end of both files, and an added block that also fits a few lines
+    higher is reported there, not where a merge puts it. So the exact lines are read from the hunk's body.
+    """
     out: dict[str, FileDiff] = {}
-    cur = None
+    cur = at = None  # at: the next (old, new) line, None outside a hunk
     for line in text.split("\n"):
-        if line.startswith("diff --git "):
+        if at and line[:1] in ("+", "-"):
+            end = (at[0] + (line[0] == "-"), at[1] + (line[0] == "+"))
+            if cur.hunks and (cur.hunks[-1].old[1], cur.hunks[-1].new[1]) == at:  # the same block goes on
+                last = cur.hunks.pop()
+                cur.hunks.append(Hunk((last.old[0], end[0]), (last.new[0], end[1])))
+            else:
+                cur.hunks.append(Hunk((at[0], end[0]), (at[1], end[1])))
+            at = end
+        elif at and line[:1] in (" ", ""):  # "": an empty line with diff.suppressBlankEmpty
+            at = (at[0] + 1, at[1] + 1)
+        elif line.startswith("diff --git "):
+            at = None
             path = _header_path(line)
             cur = out.setdefault(path, FileDiff()) if path else None
         elif cur is None:
@@ -59,7 +73,7 @@ def parse_diff(text: str) -> dict[str, FileDiff]:
         elif line.startswith("@@ "):
             m = _HUNK.match(line)
             if m:
-                cur.hunks.append(Hunk(_span(m[1], m[2]), _span(m[3], m[4])))
+                at = (_start(m[1], m[2]), _start(m[3], m[4]))
         elif line.startswith("new file mode"):
             cur.kind = "created"
         elif line.startswith("deleted file mode"):

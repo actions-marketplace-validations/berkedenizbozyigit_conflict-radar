@@ -4,17 +4,22 @@ import subprocess
 import tempfile
 import unittest
 
+from radar.hook import AS_MERGED
 from radar.hunks import Hunk, changed_spans, covered, fmt, from_base, parse_diff, to_base, touches
 
 
 class Parse(unittest.TestCase):
     def test_kinds_and_spans(self):
-        d = parse_diff("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -40,13 +40,13 @@\n-a\n+b\n@@ -60,0 +61,2 @@\n+c\n+d\n"
-                       "diff --git a/n b/n\nnew file mode 100644\n@@ -0,0 +1,3 @@\n+@@ -9 +9 @@\n"
-                       "diff --git a/g b/g\ndeleted file mode 100644\n@@ -1,4 +0,0 @@\n")
+        d = parse_diff("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -40,13 +40,13 @@\n" + "-a\n" * 13 + "+b\n" * 13 + "@@ -60,0 +61,2 @@\n+c\n+d\n"
+                       "diff --git a/n b/n\nnew file mode 100644\n@@ -0,0 +1,3 @@\n+@@ -9 +9 @@\n+--- a\n+\n"
+                       "diff --git a/g b/g\ndeleted file mode 100644\n@@ -1,4 +0,0 @@\n" + "-a\n" * 4)
         self.assertEqual(d["x"].hunks, [Hunk((40, 53), (40, 53)), Hunk((61, 61), (61, 63))])
         self.assertEqual((d["n"].kind, d["n"].hunks), ("created", [Hunk((1, 1), (1, 4))]))
         self.assertEqual((d["g"].kind, d["g"].old_spans), ("deleted", [(1, 5)]))
+
+    def test_context_lines_are_not_part_of_a_change(self):
+        d = parse_diff("diff --git a/x b/x\n@@ -4,6 +4,6 @@ f\n a\n-b\n+B\n c\n\n+new\n d\n-e\n\\ No newline at end of file\n")
+        self.assertEqual(d["x"].hunks, [Hunk((5, 6), (5, 6)), Hunk((8, 8), (8, 9)), Hunk((9, 10), (10, 10))])
 
     def test_unicode_line_separators_do_not_split_lines(self):
         d = parse_diff("diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b\x0c@@ -7 +7 @@\u2028@@ -9 +9 @@\n")
@@ -45,6 +50,34 @@ class Mapping(unittest.TestCase):
         self.assertEqual(fmt([(40, 53)]), "lines 40-52")
         self.assertEqual(fmt([(3, 4)]), "line 3")
         self.assertEqual(fmt([(53, 53)]), "line after 52")
+
+
+class PlacesLikeGit(unittest.TestCase):
+    """The hook's diff of repetitive code against git merge-file: same verdict every time."""
+
+    def verdicts(self, rng, d):
+        base = [rng.choice(["}\n", "\n", "  return;\n", "  }\n"]) if rng.random() < .6 else f"line {i}\n" for i in range(40)]
+        base += ["t\n"] * rng.randint(500, 1100)  # git -U0 cuts off an equal end in steps of 1024 bytes
+        for name in ("mine", "base", "theirs"):
+            ls = base[:]
+            if name != "base":
+                i, n = rng.randint(3, 36), rng.randint(1, 3)
+                ls[i:i] = [f"{name}\n", *base[i - n:i]]  # ends like the lines before it
+            with open(os.path.join(d, name), "w") as f:
+                f.writelines(ls)
+        spans = []
+        for name in ("mine", "theirs"):
+            out = subprocess.run(["git", "diff", "--no-index", *AS_MERGED, "base", name], cwd=d, capture_output=True, text=True).stdout
+            spans.append(parse_diff(out.replace(f" b/{name}\n", " b/base\n", 1))["base"].old_spans)
+        merge = subprocess.run(["git", "merge-file", "-p", "-q", "mine", "base", "theirs"], cwd=d, capture_output=True)
+        return any(touches(a, b) for a in spans[0] for b in spans[1]), merge.returncode != 0
+
+    def test_random_blocks(self):
+        rng = random.Random(3)
+        with tempfile.TemporaryDirectory() as d:
+            for i in range(150):
+                ours, git = self.verdicts(rng, d)
+                self.assertEqual(ours, git, f"case {i}")
 
 
 class AgreesWithGit(unittest.TestCase):

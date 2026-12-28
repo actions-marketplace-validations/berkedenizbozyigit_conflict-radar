@@ -39,6 +39,7 @@ except ImportError:  # Windows: no lock, worst case one extra hold
     fcntl = None
 
 DIFF = ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+AS_MERGED = ["-U1", "--no-indent-heuristic"]  # an added block can fit in several places: these put it where a merge does
 FILE_TOOLS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
 MAX_FILE = 4 << 20           # bigger files are compared as a whole, not line by line
 MAX_SNAPSHOT = 32 << 20      # total bytes line-hashed before one Bash call
@@ -215,7 +216,7 @@ class Repo:
         if not head and self._same(base, path, cwd):
             return None
         blob, full = self._blobs.get((base, path)), os.path.join(cwd, path)
-        r = git.run([*DIFF, "-U0", base, *([head] if head else []), "--", f":(top,literal){path}"], cwd)
+        r = git.run([*DIFF, *AS_MERGED, base, *([head] if head else []), "--", f":(top,literal){path}"], cwd)
         if not r.ok:
             self.unreadable.append((who, r.err_line))
             return None

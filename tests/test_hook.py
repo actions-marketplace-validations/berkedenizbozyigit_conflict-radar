@@ -271,6 +271,19 @@ class Cases(Base):
         edit_line(self.b, "f.txt", 10, "b two")
         self.assertIn("will conflict", self.text(self.pre("Bash", self.a, command="node build.js")))
 
+    def test_a_block_that_fits_in_two_places_is_placed_as_merge_does(self):
+        """Both add a block after the same `}`. One ends like the lines before it, so git diff -U0 puts it higher up."""
+        head, end, tail = "function f() {\n  if (!x) {\n", "    return null;\n  }\n\n", "  save();\n" + "x\n" * 1014
+        self.assertEqual(len(tail), 2 * 1024 - 10)  # git cuts off an equal end in steps of 1024 bytes
+        write(self.repo, "f.ts", head + end + tail)
+        commit_all(self.repo, "f")
+        for d in (self.a, self.b):
+            git(d, "merge", "-q", "main")
+        write(self.b, "f.ts", head + end + "  if (!y) {\n" + end + tail)
+        self.assertTrue(self.held(self.edit(self.a, "f.ts", "  save();\n", "  check();\n\n  save();\n")))
+        write(self.a, "f.ts", head + end + "  check();\n\n" + tail)
+        self.assertIn("will conflict", self.text(self.pre("Bash", self.a, sid="new", command="node build.js")))
+
     def both_change(self, n, theirs="theirs"):
         """This agent changed line n through Bash first; the other one followed."""
         self.assertEqual(self.bash(self.a, "bash x.sh", run=f"sed -i.bak '{n}s/.*/mine/' f.txt"), (None, None))
@@ -313,7 +326,7 @@ class Cases(Base):
     def test_a_comparison_that_failed_is_tried_again(self):
         self.both_change(10)
         real = git_module.run
-        broken = lambda args, *a, **kw: git_module.GitResult(128, "", "boom") if "-U0" in args else real(args, *a, **kw)
+        broken = lambda args, *a, **kw: git_module.GitResult(128, "", "boom") if "-U1" in args else real(args, *a, **kw)
         with mock.patch.object(git_module, "run", broken):
             self.assertIn("could not compare", self.text(self.pre("Bash", self.a, command="node build.js")))
         self.assertIn("will conflict", self.text(self.pre("Bash", self.a, command="node build.js")))
