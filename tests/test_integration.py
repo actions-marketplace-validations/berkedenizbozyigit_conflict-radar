@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from gitfixture import (
-    ENV, HAS_MERGE_TREE, add_worktree, commit_all, edit_line, git, lines, make_demo, make_repo, norm_lines,
+    ENV, HAS_MERGE_TREE, add_detached, add_worktree, commit_all, edit_line, git, lines, make_demo, make_repo, norm_lines,
     run_cli, write,
 )
 
@@ -413,6 +413,47 @@ class RadarIgnore(Base):
         code, out, err = run_cli("--repo", self.demo)
         self.assertEqual(code, 64)
         self.assertIn(".radarignore", err)
+
+
+class SameName(Base):
+    """Detached worktrees at one commit used to share the name `detached@<sha>`."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = make_repo(self.tmp, {"f.txt": lines(9), "README": "x\n"})
+        self.sha = git(self.repo, "rev-parse", "main").strip()[:7]
+
+    def detached(self, name, line=None):
+        path = add_detached(self.repo, name, self.sha)
+        if line:
+            edit_line(path, "f.txt", line, name)
+        else:
+            write(path, f"{name}.txt", "x\n")
+            git(path, "add", "-A")
+        return f"detached@{self.sha} ({name})"
+
+    def test_no_pair_is_lost(self):
+        d1, d2, _ = self.detached("d1", 3), self.detached("d2", 3), self.detached("d3")
+        code, d = self.scan_json(self.repo)
+        self.assertEqual(code, 1, "the conflict between d1 and d2 was dropped")
+        self.assertEqual([(p["a"], p["b"]) for p in d["pairs"] if p["merge"] == "conflict"], [(d1, d2)])
+        self.assertEqual(len(d["pairs"]), 3)
+
+    def test_conflict_with_the_base_stays_with_its_worktree(self):
+        d1, _ = self.detached("d1", 3), self.detached("d2")
+        edit_line(self.repo, "f.txt", 3, "main")
+        commit_all(self.repo, "main moves on")
+        new = add_worktree(self.repo, "agent-new")  # only carries main's version of f.txt
+        write(new, "README", "y\n")
+        commit_all(new, "readme")
+        _, d = self.scan_json(self.repo)
+        self.assertEqual([(p["a"], p["b"]) for p in d["pairs"] if any(f["status"] == "conflict" for f in p["files"])], [(d1, "main")])
+
+    def test_merge_order_points_to_the_other_worktree(self):
+        d1, d2 = self.detached("d1", 3), self.detached("d2", 3)
+        _, d = self.scan_json(self.repo)
+        self.assertEqual([(o["branch"], [b["branch"] for b in o["blocked_by"]]) for o in d["merge_order"]], [(d1, []), (d2, [d1])])
+        self.assertIn("-> after #1: f.txt conflicts", run_cli("--repo", self.repo)[1])
 
 
 if __name__ == "__main__":

@@ -60,6 +60,12 @@ def add_worktree(repo: str, branch: str) -> str:
     return path
 
 
+def add_detached(repo: str, name: str, commit: str = "main") -> str:
+    path = os.path.join(repo, ".worktrees", name)
+    git(repo, "worktree", "add", "-q", "--detach", path, commit)
+    return path
+
+
 def write(root: str, rel: str, content) -> None:
     p = os.path.join(root, rel)
     os.makedirs(os.path.dirname(p), exist_ok=True)

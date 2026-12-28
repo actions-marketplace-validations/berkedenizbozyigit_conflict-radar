@@ -29,6 +29,19 @@ class Porcelain(unittest.TestCase):
         self.assertTrue(bare.bare)
         self.assertIsNone(main.prunable)
 
+    def test_only_colliding_names_change(self):
+        def names(*wts):
+            text = "".join(f"worktree {path}\0HEAD {head}\0{kind}\0\0" for path, head, kind in wts)
+            return [w.name for w in parse_porcelain_z(text)]
+
+        self.assertEqual(names(("/r", "a" * 9, "branch refs/heads/main"), ("/w/1", "b" * 9, "detached"), ("/w/2", "b" * 9, "detached"),
+                               ("/w/3", "c" * 9, "detached")),
+                         ["main", "detached@bbbbbbb (1)", "detached@bbbbbbb (2)", "detached@ccccccc"])
+        self.assertEqual(names(("/v/1", "b" * 9, "detached"), ("/w/1", "b" * 9, "detached")),  # same folder name too
+                         ["detached@bbbbbbb (/v/1)", "detached@bbbbbbb (/w/1)"])
+        self.assertEqual(names(("/w/1", "a" * 9, "branch refs/heads/x"), ("/w/2", "a" * 9, "branch refs/heads/x")),  # worktree add --force
+                         ["x (1)", "x (2)"])
+
     def test_realpath(self):
         with tempfile.TemporaryDirectory() as td:
             real = os.path.join(td, "real")

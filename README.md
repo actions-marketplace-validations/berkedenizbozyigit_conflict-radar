@@ -28,8 +28,16 @@ cd your-repo && radar       # what collides right now
 radar hook install          # warn Claude Code before it edits (asks first)
 ```
 
-`radar --check "npm ci && npm test"` also finds merges that git accepts but that break the tests. It runs the
-command on code from every worktree, in temporary copies: [details](docs/how-it-works.md#clean-merges-that-break---check).
+Git can accept a merge that breaks the code. One agent makes `currency` required in `charge()`, another adds a
+call without it:
+
+```
+$ radar --check "python3 -m unittest"
+  broken  agent-a <> agent-b  both pass alone; merged tree failed twice (exit 1)
+      TypeError: charge() missing 1 required positional argument: 'currency'
+```
+
+This runs your command on code from every worktree, in temporary copies: [details](docs/how-it-works.md#clean-merges-that-break---check).
 
 For pull requests, add `.github/workflows/conflict-radar.yml` and get this comment:
 
@@ -63,7 +71,7 @@ python3 backtest.py path/to/repo
 
 [How it works](docs/how-it-works.md) · [Claude Code hook](docs/claude-code-hook.md) · [GitHub Action](docs/github-action.md) · [Herdr panel](docs/herdr-panel.md)
 
-It compares lines: two changes that merge cleanly can still break each other. Found a wrong or missing
-warning? [Open an issue](https://github.com/berkedenizbozyigit/conflict-radar/issues).
+Warnings compare lines; only `radar --check` runs the merged code, and it finds what your command tests. Found a
+wrong or missing warning? [Open an issue](https://github.com/berkedenizbozyigit/conflict-radar/issues).
 
 MIT. [![tests](https://github.com/berkedenizbozyigit/conflict-radar/actions/workflows/tests.yml/badge.svg)](https://github.com/berkedenizbozyigit/conflict-radar/actions/workflows/tests.yml)

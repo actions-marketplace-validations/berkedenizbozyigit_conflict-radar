@@ -1,6 +1,7 @@
 """Parse `git worktree list --porcelain -z`."""
 import os
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -12,12 +13,21 @@ class Worktree:
     detached: bool = False
     locked: bool = False
     prunable: str | None = None  # git's reason when the worktree dir is gone
+    suffix: str = ""            # set when another worktree would have the same name
 
     @property
     def name(self) -> str:
         if self.branch:
-            return self.branch
-        return f"detached@{(self.head or '')[:7]}" if self.head else os.path.basename(self.path)
+            return self.branch + self.suffix
+        return (f"detached@{self.head[:7]}" if self.head else os.path.basename(self.path)) + self.suffix
+
+
+def _unique_names(wts: list[Worktree]) -> list[Worktree]:
+    """Names are keys everywhere else. Detached worktrees at one commit share theirs, so the folder tells them apart."""
+    for label in (os.path.basename, str):  # the whole path when the folder names are the same too
+        count = Counter(w.name for w in wts)
+        wts = [replace(w, suffix=f" ({label(w.path)})") if count[w.name] > 1 else w for w in wts]
+    return wts
 
 
 def parse_porcelain_z(text: str) -> list[Worktree]:
@@ -43,4 +53,4 @@ def parse_porcelain_z(text: str) -> list[Worktree]:
             locked="locked" in f,
             prunable=(f["prunable"] or "prunable") if "prunable" in f else None,
         ))
-    return out
+    return _unique_names(out)

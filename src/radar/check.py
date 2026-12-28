@@ -1,5 +1,6 @@
 """`radar --check`: run the user's command on each side and on the merged tree of every clean pair.
 
+A worktree that is behind the base is also paired with the base, so that what the base broke is not blamed on others.
 Trees are unpacked in a temp folder outside the repo. This executes code from every worktree,
 so only the CLI may call it, never `radar hook` or the GitHub Action.
 """
@@ -14,7 +15,8 @@ from itertools import combinations
 
 from radar import git
 from radar.merge import trial_merge
-from radar.model import CheckedPair, CheckedWorktree, CheckResult, CheckRun, Report
+from radar.model import CheckedPair, CheckedWorktree, CheckResult, CheckRun, Report, WorktreeChanges
+from radar.report import _safe
 from radar.scan import ScanError
 
 OUTPUT_LINES = 20
@@ -90,6 +92,11 @@ def _blame(sides: list[tuple[str, CheckRun]]) -> str | None:
     return "; ".join(why) or None
 
 
+def _lacks(repo: str, older: WorktreeChanges, newer: WorktreeChanges) -> bool:
+    """Does `newer` carry commits of the base that `older` has not seen?"""
+    return not git.run(["merge-base", "--is-ancestor", newer.merge_base, older.merge_base], repo).ok
+
+
 def check(report: Report, command: str, timeout: int) -> CheckResult:
     tmp = os.path.realpath(tempfile.gettempdir())
     for path in [report.repo, *(w.path for w in report.worktrees)]:
@@ -102,14 +109,30 @@ def check(report: Report, command: str, timeout: int) -> CheckResult:
 
     reported = {(p.a, p.b) for p in report.pairs if p.merge == "conflict"}
     worktrees = [w for w in report.worktrees if w.status == "ok" and w.files and not w.finished]
-    merges = {(a.name, b.name): trial_merge(report.repo, a.rev, b.rev)
-              for a, b in combinations(worktrees, 2) if (a.name, b.name) not in reported}
-    needed = {name for pair, m in merges.items() if m.status == "clean" for name in pair}
+    name = report.base_ref
+    if name in {w.name for w in worktrees}:  # the base branch is checked out and has uncommitted work
+        name += " (base)"
+    base = WorktreeChanges(name=name, path=report.repo, branch=report.base_ref, head=report.base_commit, rev=report.base_commit)
+    couples = [(w, base) for w in worktrees if w.merge_base != report.base_commit and (w.name, report.base_ref) not in reported]
+    couples += [(a, b) for a, b in combinations(worktrees, 2) if (a.name, b.name) not in reported]
+    merges = {(a.name, b.name): trial_merge(report.repo, a.rev, b.rev) for a, b in couples}
+    needed = {n for pair, m in merges.items() if m.status == "clean" for n in pair}
+
+    trees, plan = {}, {}  # plan: tree id -> what to call its run; the same tree never runs twice, except for the one retry
+    for w in [base, *worktrees]:
+        if w.name in needed:
+            trees[w.name] = git.run(["rev-parse", "--verify", f"{w.rev}^{{tree}}"], report.repo)
+            plan.setdefault(trees[w.name].out.strip(), w.name)
+    for (a, b), m in merges.items():
+        if m.status == "clean":
+            plan.setdefault(m.tree, f"{a} <> {b}")
+    number = {tree: i for i, tree in enumerate(plan, 1)}
 
     root = tempfile.mkdtemp(prefix="radar-check-")
-    ran, verdicts = {}, {}  # tree id -> CheckRun: the same tree never runs twice, except for the one retry
+    ran, verdicts = {}, {}  # tree id -> CheckRun
 
-    def run(tree: str) -> CheckRun:
+    def run(tree: str, note: str = "") -> CheckRun:
+        print(f"radar: check {number[tree]}/{len(plan)} {_safe(plan[tree])}{note}", file=sys.stderr, flush=True)
         folder = tempfile.mkdtemp(dir=root)
         try:
             error = _unpack(git_dir, tree, folder)
@@ -122,26 +145,38 @@ def check(report: Report, command: str, timeout: int) -> CheckResult:
             ran[tree] = run(tree)
         return ran[tree]
 
+    def base_trouble(a: WorktreeChanges, b: WorktreeChanges) -> str | None:
+        """Not this pair's fault: one side carries newer base commits that the other does not get along with."""
+        for older, newer in ((a, b), (b, a)):
+            status = with_base.get(older.name, "passed")
+            if newer is not base and status != "passed" and _lacks(report.repo, older, newer):
+                what = f"{older.name} breaks with {name}" if status == "broken" else f"{older.name} <> {name} is not proven"
+                return f"not run: {what}, and {newer.name} has newer commits of {name}"
+        return None
+
     try:
         sides, checked = {}, []
-        for w in worktrees:
+        for w in [base, *worktrees]:
             if w.name in needed:
-                tree = git.run(["rev-parse", "--verify", f"{w.rev}^{{tree}}"], report.repo)
+                tree = trees[w.name]
                 sides[w.name] = once(tree.out.strip()) if tree.ok else _unknown(tree.err_line)
                 checked.append(CheckedWorktree(w.name, sides[w.name], sum(f.source == "untracked" for f in w.files.values())))
-        pairs = []
-        for (a, b), m in merges.items():
+        pairs, with_base = [], {a: "conflict" for a, b in reported if b == report.base_ref}
+        for a, b in couples:
+            m = merges[a.name, b.name]
             if m.status == "unknown":
                 result = _unknown(f"trial merge failed: {m.error}")
             elif m.status == "conflict":  # .radarignore hides it, or it is reported against the base
                 result = _unknown("not run: git conflict in an ignored path or with the base")
-            elif why := _blame([(a, sides[a]), (b, sides[b])]):
+            elif why := _blame([(a.name, sides[a.name]), (b.name, sides[b.name])]) or base_trouble(a, b):
                 result = _unknown(why)
             else:
                 if m.tree not in verdicts:
-                    verdicts[m.tree] = _merged(once(m.tree), lambda: run(m.tree))
+                    verdicts[m.tree] = _merged(once(m.tree), lambda: run(m.tree, " (retry)"))
                 result = verdicts[m.tree]
-            pairs.append(CheckedPair(a, b, result))
+            if b is base:
+                with_base[a.name] = result.status
+            pairs.append(CheckedPair(a.name, b.name, result))
     finally:
         _delete(root)
     return CheckResult(command, timeout, checked, pairs)

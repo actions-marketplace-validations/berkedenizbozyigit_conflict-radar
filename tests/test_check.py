@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gitfixture import ENV, HAS_MERGE_TREE, add_worktree, commit_all, edit_line, git, lines, make_repo, norm_lines, run_cli, write
+from gitfixture import ENV, HAS_MERGE_TREE, add_detached, add_worktree, commit_all, edit_line, git, lines, make_repo, norm_lines, run_cli, write
 
 UNITTEST = f"{shlex.quote(sys.executable)} -m unittest"
 BOTH = "[ -f a.txt ] && [ -f b.txt ]"  # true only in the merged tree of plain_repo()
@@ -293,9 +293,123 @@ class Processes(Base):
             time.sleep(0.05)
         self.assertEqual(len(self.logged()), 1, "the command never started")
         p.send_signal(signal.SIGINT)
-        self.assertNotEqual(p.wait(timeout=15), 0)
+        code = p.wait(timeout=15)
+        self.assertNotEqual(code, 0)
         self.assertEqual(os.listdir(self.scratch), [])
         self.assert_dead(int(self.logged()[0]))
+        self.assertEqual(code, 130)
+        self.assertEqual(p.stderr.read().splitlines(), ["radar: check 1/3 agent-a", "radar: interrupted"])
+
+
+class SameName(Base):
+    def test_detached_worktrees_at_one_commit(self):
+        repo = make_repo(self.tmp, {"top.txt": "x\n"})
+        names = []
+        for n in "123":
+            path = add_detached(repo, f"d{n}")
+            write(path, f"{n}.txt", "x\n")
+            git(path, "add", "-A")
+            names.append(f"detached@{git(repo, 'rev-parse', 'main')[:7]} (d{n})")
+        code, check = self.check(repo, "! { [ -f 1.txt ] && [ -f 2.txt ]; }")
+        self.assertEqual(code, 1, "d1 <> d2 was lost")
+        d1, d2, d3 = names
+        self.assertEqual([(p["a"], p["b"], p["status"]) for p in check["pairs"]],
+                         [(d1, d2, "broken"), (d1, d3, "passed"), (d2, d3, "passed")])
+        self.assertEqual([w["name"] for w in check["worktrees"]], names)
+
+
+class BehindTheBase(Base):
+    def main_moves(self, repo, files):
+        for name, text in files.items():
+            write(repo, name, text)
+        commit_all(repo, "main moves on")
+
+    def verdicts(self, check):
+        return [(p["a"], p["b"], p["status"]) for p in check["pairs"]]
+
+    def old_caller(self):
+        """agent-a calls charge() the old way; main has made the parameter required since."""
+        repo = make_repo(self.tmp, {"billing.py": "def charge(amount, currency='EUR'):\n    return amount\n",
+                                    "test_billing.py": billing_test("5"), "README": "x\n"})
+        a = add_worktree(repo, "agent-a")
+        write(a, "refund.py", "from billing import charge\n\n\ndef refund(amount):\n    return -charge(amount)\n")
+        write(a, "test_refund.py", REFUND_TEST)
+        commit_all(a, "refund")
+        self.main_moves(repo, {"billing.py": "def charge(amount, currency):\n    return amount\n", "test_billing.py": billing_test("5, 'EUR'")})
+        return repo
+
+    def test_the_base_is_blamed_not_the_other_worktree(self):
+        repo = self.old_caller()
+        b = add_worktree(repo, "agent-b")
+        write(b, "README", "y\n")
+        commit_all(b, "readme")
+        code, check = self.check(repo, UNITTEST)
+        self.assertEqual(self.verdicts(check), [("agent-a", "main", "broken"), ("agent-a", "agent-b", "unknown")])
+        self.assertIn("agent-a breaks with main", check["pairs"][1]["reason"])
+        self.assertEqual(code, 1)
+
+    def test_the_only_worktree(self):
+        repo = self.old_caller()
+        code, out, _ = run_cli("--repo", repo, "--check", UNITTEST)
+        self.assertEqual(code, 1)
+        self.assertIn("broken agent-a <> main both pass alone; merged tree failed twice (exit 1)", norm_lines(out))
+
+    def test_a_failing_base_blames_nobody(self):
+        repo = make_repo(self.tmp, {"top.txt": "x\n"})
+        a = add_worktree(repo, "agent-a")
+        self.main_moves(repo, {"bad.txt": "x\n"})
+        b = add_worktree(repo, "agent-b")
+        for path, name in ((a, "a.txt"), (b, "fix.txt")):
+            write(path, name, "x\n")
+            commit_all(path, name)
+        # main fails, a and b pass, a + b fails: main's fault as far as anyone can tell
+        code, check = self.check(repo, "[ ! -f bad.txt ] || { [ -f fix.txt ] && [ ! -f a.txt ]; }")
+        self.assertEqual(self.verdicts(check), [("agent-a", "main", "unknown"), ("agent-a", "agent-b", "unknown")])
+        self.assertEqual(check["pairs"][0]["reason"], "main fails alone")
+        self.assertIn("main", check["pairs"][1]["reason"])
+        self.assertEqual({w["name"]: w["status"] for w in check["worktrees"]}, {"main": "failed", "agent-a": "passed", "agent-b": "passed"})
+        self.assertEqual(code, 2)
+
+    def test_a_git_conflict_with_the_base_is_no_reason_to_blame_a_pair(self):
+        repo = make_repo(self.tmp, {"f.txt": lines(5)})
+        a = add_worktree(repo, "agent-a")
+        edit_line(a, "f.txt", 3, "a")
+        write(a, "a.txt", "x\n")
+        commit_all(a, "a")
+        self.main_moves(repo, {"m.txt": "x\n"})
+        b = add_worktree(repo, "agent-b")  # has m.txt, but not main's later edit of f.txt
+        write(b, "b.txt", "x\n")
+        commit_all(b, "b")
+        edit_line(repo, "f.txt", 3, "main")
+        commit_all(repo, "main edits the same line")
+        code, check = self.check(repo, "! { [ -f a.txt ] && [ -f m.txt ]; }")
+        self.assertEqual(self.verdicts(check), [("agent-b", "main", "passed"), ("agent-a", "agent-b", "unknown")])
+        self.assertEqual(code, 1)  # the git conflict
+
+    def test_a_pair_that_carries_nothing_newer_keeps_its_verdict(self):
+        repo, _, _ = self.plain_repo()
+        self.main_moves(repo, {"m.txt": "x\n"})
+        _, check = self.check(repo, f"! {{ {BOTH}; }} && ! {{ [ -f a.txt ] && [ -f m.txt ]; }}")
+        self.assertEqual(self.verdicts(check), [("agent-a", "main", "broken"), ("agent-b", "main", "passed"), ("agent-a", "agent-b", "broken")])
+
+    def test_uncommitted_work_on_the_base_branch_is_told_apart(self):
+        repo, _, b = self.plain_repo()
+        git(repo, "worktree", "remove", b)
+        self.main_moves(repo, {"m.txt": "x\n"})
+        write(repo, "top.txt", "edited\n")
+        _, check = self.check(repo, "true")
+        self.assertEqual(self.verdicts(check), [("agent-a", "main (base)", "passed"), ("main", "agent-a", "passed")])
+
+
+class Progress(Base):
+    def test_one_line_per_run_on_stderr(self):
+        repo, _, _ = self.plain_repo()
+        for extra in ([], ["--json"]):
+            with self.subTest(extra):
+                _, out, err = run_cli("--repo", repo, "--check", f"! {{ {BOTH}; }}", *extra)
+                self.assertEqual(err.splitlines(), ["radar: check 1/3 agent-a", "radar: check 2/3 agent-b",
+                                                    "radar: check 3/3 agent-a <> agent-b", "radar: check 3/3 agent-a <> agent-b (retry)"])
+                self.assertNotIn("radar: check", out)
 
 
 class Usage(Base):

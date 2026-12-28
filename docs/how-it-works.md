@@ -50,6 +50,10 @@ Two worktrees can merge cleanly and still break each other: one makes a paramete
 other adds a call without it. `radar --check "<command>"` runs your command on each worktree alone,
 then on the merged tree of every pair that merges cleanly.
 
+A worktree that is behind the base branch is also merged with the base and run, so a break that
+comes from the base is reported as `agent-a <> main`. Pairs that would only repeat it are `unknown`,
+with a reason that names the base. If the base fails on its own, radar says so and blames nobody.
+
 **This executes code from every worktree.** It is off by default, and neither the Claude Code hook
 nor the GitHub Action uses it.
 
@@ -63,9 +67,10 @@ Pairs with a git conflict are not run. File rows and the merge order do not chan
 in the CHECK section, and under `check` in the JSON.
 
 Runs happen one at a time, `--check-timeout` seconds each at most (default 300), and the same tree
-runs only once, except for the one retry. Each run gets a fresh temp folder that is deleted
-afterwards, also on Ctrl-C. Everything the
-command started is killed when it ends.
+runs only once, except for the one retry. Each run is announced on stderr, e.g.
+`radar: check 3/21 agent-a <> agent-b`; runs that turn out to be unnecessary are skipped, so numbers
+can jump. Each run gets a fresh temp folder that is deleted afterwards, also on Ctrl-C. Everything
+the command started is killed when it ends, unless it started its own session (`setsid`, many daemons).
 
 Limits:
 
@@ -75,7 +80,9 @@ Limits:
   are missing. `git add` is enough to include them.
 - If the project is installed in editable mode, Python may import your checkout instead of the
   merged tree, and the check passes wrongly. radar cannot detect this.
-- A worktree is not checked against a newer base branch.
+- Only pairs are run: two worktrees, or one that is behind and the base. A break that needs three
+  branches together is missed.
+- Submodules are empty folders.
 - Only Ctrl-C cleans up; a radar killed by another signal can leave its temp folder and the command behind.
 
 ## Ignoring paths: `.radarignore`

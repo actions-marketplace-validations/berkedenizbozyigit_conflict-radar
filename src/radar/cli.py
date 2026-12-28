@@ -59,6 +59,11 @@ def main(argv=None) -> int:
     except ScanError as e:
         print(f"radar: {_safe(str(e))}", file=sys.stderr)  # may echo paths and git stderr
         return EXIT_USAGE
+    except KeyboardInterrupt:
+        if args.check is None:
+            raise
+        print("radar: interrupted", file=sys.stderr)
+        return 130
 
     if args.json:
         print(json.dumps(to_dict(report), indent=2))  # ASCII-only: C1 controls are escaped too
