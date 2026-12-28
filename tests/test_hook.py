@@ -58,6 +58,10 @@ class Base(unittest.TestCase):
         self.assertNotIn(h.get("permissionDecision"), ("allow", "ask"))  # radar never approves
         return h.get("permissionDecisionReason") or h["additionalContext"]
 
+    def start(self, cwd):
+        out = self.send({"hook_event_name": "SessionStart", "session_id": "s", "cwd": cwd, "source": "startup"})
+        return out and self.text(out)
+
     def log(self):
         with open(os.path.join(self.tmp, "state", "hook.jsonl")) as fh:
             return [json.loads(l) for l in fh]
@@ -142,6 +146,7 @@ class Demo(Base):
             self.assertIn("/login", fh.read())
 
     def test_unguessable_command_is_reported_after(self):
+        self.start(self.auth)  # names the conflict that is there already
         write(self.tmp, "fix.sh", "sed -i.bak 's|/auth/44|/auth/x|' src/routes.ts\nexit 1\n")
         pre, post = self.bash(self.auth, f"bash {self.tmp}/fix.sh")  # fails, but the file was written
         self.assertIsNone(pre)
@@ -150,12 +155,14 @@ class Demo(Base):
         self.assertIsNone(self.edit(self.auth, "src/routes.ts", self.l(45), "x\n"))  # told already: no hold
 
     def test_reads_are_silent(self):
+        self.start(self.auth)  # names the conflict that is there already
         for cmd in ["cat src/routes.ts", "git diff main...agent/export -- src/routes.ts", "touch src/routes.ts"]:
             self.assertEqual(self.bash(self.auth, cmd), (None, None), cmd)
         self.assertEqual(os.listdir(os.path.join(self.tmp, "state", "pending")), [])
 
     def test_undoing_an_overlap_is_silent(self):
-        self.assertEqual(self.bash(self.auth, "true", run="git show main:src/routes.ts > src/routes.ts"), (None, None))
+        self.start(self.auth)  # names the conflict that is there already
+        self.assertEqual(self.bash(self.auth, "bash undo.sh", run="git show main:src/routes.ts > src/routes.ts"), (None, None))
 
     def test_repo_is_not_touched(self):
         def snap():
@@ -163,6 +170,7 @@ class Demo(Base):
         before = snap()
         self.edit(self.auth, "src/routes.ts", self.l(44), "x\n")
         self.bash(self.auth, "cat src/routes.ts")
+        self.assertIn("will conflict", self.text(self.pre("Bash", self.auth, sid="new", command="node build.js")))
         self.assertEqual(snap(), before)
 
     def test_log_has_no_command_text(self):
@@ -245,6 +253,78 @@ class Cases(Base):
         edit_line(self.b, "f.txt", 3, "theirs")
         self.assertTrue(self.held(self.edit(self.a, "f.txt", "line 3\n", "x\n")))
         self.assertIn("will conflict", self.text(self.bash(self.a, "bash x.sh", run="sed -i.bak '3s/.*/x/' f.txt")[1]))
+
+    def test_branches_that_merged_each_other_are_compared_as_git_does(self):
+        """Two merge bases: against either one alone, a line changed on one side only looks like a conflict."""
+        edit_line(self.a, "f.txt", 3, "a one")
+        edit_line(self.b, "f.txt", 10, "b one")
+        first = []
+        for d in (self.a, self.b):
+            commit_all(d, "one")
+            first.append(git(d, "rev-parse", "HEAD").strip())
+        git(self.a, "merge", "-q", "-m", "m", first[1])
+        git(self.b, "merge", "-q", "-m", "m", first[0])
+        edit_line(self.a, "f.txt", 10, "a two")
+        edit_line(self.b, "f.txt", 3, "b two")
+        self.assertIsNone(self.pre("Bash", self.a, command="node build.js"))
+        self.assertEqual(self.log()[-1]["clean"], 1)
+        edit_line(self.b, "f.txt", 10, "b two")
+        self.assertIn("will conflict", self.text(self.pre("Bash", self.a, command="node build.js")))
+
+    def both_change(self, n, theirs="theirs"):
+        """This agent changed line n through Bash first; the other one followed."""
+        self.assertEqual(self.bash(self.a, "bash x.sh", run=f"sed -i.bak '{n}s/.*/mine/' f.txt"), (None, None))
+        edit_line(self.b, "f.txt", n, theirs)
+
+    def test_the_first_agent_is_told_once_and_never_held(self):
+        self.both_change(10)
+        self.assertIsNone(self.pre("Bash", self.a, command="git log"))  # read-only: no check
+        out = self.pre("Bash", self.a, command="node build.js")
+        self.assertFalse(self.held(out))
+        for part in ("worktree agent/b", "f.txt, line 10 (not committed yet", "this worktree changed line 10", "will conflict"):
+            self.assertIn(part, self.text(out))
+        self.assertEqual(self.log()[-1]["decision"], "allow+conflict")
+        self.assertIsNone(self.pre("Bash", self.a, command="node build.js"))
+        edit_line(self.b, "f.txt", 10, "theirs again")
+        self.assertIsNone(self.pre("Bash", self.a, command="node build.js"))
+        self.both_change(17)
+        self.assertIn("lines 10, 17 (", self.text(self.pre("Bash", self.a, command="node build.js")))
+
+    def test_the_first_agent_is_not_told_what_git_can_merge(self):
+        self.both_change(10, "mine")
+        edit_line(self.b, "f.txt", 3, "theirs")
+        self.assertIsNone(self.pre("Bash", self.a, command="node build.js"))
+        self.assertEqual(self.log()[-1]["clean"], 1)
+
+    def test_a_pair_is_compared_again_only_when_a_side_changed(self):
+        self.both_change(10)
+        real, seen = git_module.run, []
+        spy = lambda args, *a, **kw: seen.append(args[0]) or real(args, *a, **kw)
+        with mock.patch.object(git_module, "run", spy):
+            self.pre("Bash", self.a, command="node build.js")
+            self.assertIn("merge-file", seen)
+            seen.clear()
+            self.pre("Bash", self.a, command="node build.js")
+            self.assertNotIn("merge-file", seen)
+            edit_line(self.a, "f.txt", 10, "mine, longer")
+            self.pre("Bash", self.a, command="node build.js")
+            self.assertIn("merge-file", seen)
+
+    def test_a_comparison_that_failed_is_tried_again(self):
+        self.both_change(10)
+        real = git_module.run
+        broken = lambda args, *a, **kw: git_module.GitResult(128, "", "boom") if "-U0" in args else real(args, *a, **kw)
+        with mock.patch.object(git_module, "run", broken):
+            self.assertIn("could not compare", self.text(self.pre("Bash", self.a, command="node build.js")))
+        self.assertIn("will conflict", self.text(self.pre("Bash", self.a, command="node build.js")))
+
+    def test_many_overlaps_are_checked_over_several_calls(self):
+        for d in (self.a, self.b):
+            for i in range(5):
+                write(d, f"n{i}.txt", d)
+        with mock.patch.object(hook, "MAX_PAIRS", 3):
+            said = [self.pre("Bash", self.a, command="node build.js") for _ in range(3)]
+        self.assertEqual([self.text(s).count("also created") if s else 0 for s in said], [3, 2, 0])
 
     def test_replace_all_checks_every_place(self):
         edit_line(self.b, "f.txt", 19, "theirs")
@@ -382,16 +462,19 @@ class Briefing(Base):
         self.demo = make_demo(self.tmp)
         self.wt = lambda n: os.path.join(self.demo, ".worktrees", n)
 
-    def start(self, cwd):
-        out = self.send({"hook_event_name": "SessionStart", "session_id": "s", "cwd": cwd, "source": "startup"})
-        return out and self.text(out)
-
     def test_lists_others_and_own_conflicts(self):
         write(self.wt("export"), "src/csv.ts", "new, not committed\n")
         text = self.start(self.wt("auth"))
         self.assertIn("- agent/export, last change just now: package.json, src/csv.ts, src/routes.ts", text)
         self.assertNotIn("- agent/auth", text)
         self.assertIn("already conflicts with agent/export in: src/routes.ts", text)
+
+    def test_a_conflict_named_at_the_start_is_not_repeated_but_an_edit_is_still_held(self):
+        auth = self.wt("auth")
+        self.assertIn("already conflicts", self.start(auth))
+        self.assertIsNone(self.pre("Bash", auth, command="node build.js"))
+        self.assertIn("will conflict", self.text(self.pre("Bash", auth, sid="other", command="node build.js")))
+        self.assertTrue(self.held(self.edit(auth, "src/routes.ts", "auth: 44", "auth: 45")))
 
     def test_from_a_subfolder_and_from_main(self):
         self.assertIn("- agent/export", self.start(os.path.join(self.wt("auth"), "src")))

@@ -5,7 +5,9 @@ Claude Code runs this when a session starts (who else is changing what, see brie
   PreToolUse, file tools   the target lines were changed in another worktree: hold once, give the
                            facts; sent again, let it through and repeat the facts next to the result
                            (another hook's denial may have hidden the hold).
-  PreToolUse, Bash         looks like it writes a file another worktree changed: hold once.
+  PreToolUse, Bash         looks like it writes a file another worktree changed: hold once. Otherwise say,
+                           once and without a hold, where another worktree's later change now conflicts
+                           with what this one already has.
   PostToolUse[Failure],    compare the contested files with how they were before the command and
   Bash                     report what really landed on another worktree's lines.
 
@@ -19,6 +21,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 
@@ -40,6 +43,7 @@ FILE_TOOLS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebo
 MAX_FILE = 4 << 20           # bigger files are compared as a whole, not line by line
 MAX_SNAPSHOT = 32 << 20      # total bytes line-hashed before one Bash call
 MAX_LISTED = 5               # files named in one message
+MAX_PAIRS = 40               # (worktree, file) pairs compared before one Bash call; the rest wait for the next one
 MAX_LOG = 5 << 20
 MAX_CACHE = 2000
 KEEP_STATE = 7 * 86400
@@ -149,6 +153,8 @@ class Repo:
         self.base = base.commit if base else None
         self._blobs: dict[tuple[str, str], str] = {}
         self._mine: dict[tuple[str, str], FileDiff] = {}
+        self._trees: dict[str, str | None] = {}
+        self._lock = threading.Lock()
 
     def their_paths(self, o: Other) -> list[str]:
         """Every path the other worktree may have changed; the diff of a single path decides."""
@@ -233,17 +239,37 @@ class Repo:
         base = git.blob(base_id, self.me.path) if base_id else b""
         if theirs is None or base is None:
             return False
-        with tempfile.TemporaryDirectory(prefix="radar-") as tmp:
-            for name, data in (("mine", mine), ("base", base), ("theirs", theirs)):
-                with open(os.path.join(tmp, name), "wb") as fh:
-                    fh.write(data)
-            return git.run(["merge-file", "-p", "-q", "mine", "base", "theirs"], tmp).ok
+        if _merge_file(mine, base, theirs):
+            return True
+        tree = self._merged_base(o)
+        base = git.blob(f"{tree}:{path}", self.me.path) if tree else None
+        return base is not None and _merge_file(mine, base, theirs)
+
+    def _merged_base(self, o: Other) -> str | None:
+        """Branches that merged each other have two merge bases. Git merges those first and uses the result (a tree)."""
+        with self._lock:
+            if o.wt.head not in self._trees:
+                r = git.run(["merge-base", "--all", self.me.head, o.wt.head], self.me.path)
+                bases, tree = r.out.split() if r.ok else [], None
+                if len(bases) == 2:  # shortcut: more than two stay a warning, add them when that is seen in practice
+                    r = git.run(["merge-tree", "--write-tree", "--name-only", "-z", *bases], self.me.path)
+                    tree = r.out.split("\0")[0] if r.code in (0, 1) else None
+                self._trees[o.wt.head] = tree
+            return self._trees[o.wt.head]
 
     def uncommitted(self, o: Other, path: str) -> bool:
         if o.gone:
             return False
         r = git.run(["status", "--porcelain", "-z", "--", f":(top,literal){path}"], o.wt.path)
         return r.ok and bool(r.out)
+
+
+def _merge_file(mine: bytes, base: bytes, theirs: bytes) -> bool:
+    with tempfile.TemporaryDirectory(prefix="radar-") as tmp:
+        for name, data in (("mine", mine), ("base", base), ("theirs", theirs)):
+            with open(os.path.join(tmp, name), "wb") as fh:
+                fh.write(data)
+        return git.run(["merge-file", "-p", "-q", "mine", "base", "theirs"], tmp).ok
 
 
 def _merge_bases(me: Worktree, others: list[Worktree]) -> dict[str, tuple[str, str]]:
@@ -460,7 +486,7 @@ def pre_bash(event: dict, note: dict) -> dict | None:
                         continue
                     d = repo.their_diff(o, path)
                     if d and d.hunks:
-                        memo["bash"] = True
+                        memo["bash"], memo["shown"] = True, d.old_spans
                         held.append((o, path, d, repo.my_diff(o, path), d.old_spans))
     if held:
         note.update(decision="hold", path=guess[:MAX_LISTED])
@@ -476,8 +502,8 @@ def pre_bash(event: dict, note: dict) -> dict | None:
         files[p] = {"stamp": stamp, "lines": _hash_lines(full) if budget > 0 else None}
     pending = _path("pending", _slug(event.get("session_id"), event.get("tool_use_id")) + ".json")
     _prune("pending")
-    _write_json(pending, files)
-    return _unreadable(event, repo, note)
+    _write_json(pending, files)  # first: the report after the command must not depend on the comparison below
+    return _new_conflicts(event, note, repo, contested, files) or _unreadable(event, repo, note)
 
 
 def post_bash(event: dict, note: dict) -> dict | None:
@@ -491,7 +517,6 @@ def post_bash(event: dict, note: dict) -> dict | None:
         return None
     note["worktree"] = repo.me.name
     changed: dict[str, list[Span]] = {}
-    clean: list[str] = []
     for p, was in before.items():
         full = os.path.join(repo.me.path, p)
         if _stamp(full) == was["stamp"]:
@@ -509,29 +534,15 @@ def post_bash(event: dict, note: dict) -> dict | None:
     def check(item):
         path, spans = item
         repo.load_blobs(path)
-        out = []
-        for o in repo.others:
-            d = repo.their_diff(o, path)
-            if not d or not d.hunks:
-                continue
-            mine = repo.my_diff(o, path)  # only what is still different from the merge base can conflict
-            new = [h for h in mine.hunks if any(touches(h.new, s) for s in spans)]
-            hit = [t for t in d.old_spans if any(touches(h.old, t) for h in new)]
-            if hit and repo.merges(o, path, d, read_bytes(os.path.join(repo.me.path, path))):
-                clean.append(path)
-            elif hit:
-                out.append((o, path, d, mine, hit, new))
-        return out
+        return [f for o in repo.others if (f := _overlap(repo, o, path, spans))]
 
-    found = [f for fs in git.parallel(check, changed.items()) for f in fs]
-    if clean:
-        note["clean"] = len(clean)
+    found = _conflicts(note, [f for fs in git.parallel(check, changed.items()) for f in fs])
     if not found:
         return None
     fresh = []
     with session(event) as told:
         for f in found:
-            o, path, _, _, hit, new = f
+            o, path, _, _, hit, new, _ = f
             memo = _memo(told, repo, o, path)
             known = [tuple(s) for s in memo["known"]]
             if memo["repeat"] or not _told(known, hit, [h.old for h in new]):  # repeat: held, now it did land
@@ -540,11 +551,75 @@ def post_bash(event: dict, note: dict) -> dict | None:
     if not fresh:
         return None
     note.update(decision="report", path=sorted({f[1] for f in fresh})[:MAX_LISTED])
-    facts = [f"{_what(repo, o, path, d, mine, hit)}, and the command changed {fmt([h.new for h in new])}"
-             for o, path, d, mine, hit, new in fresh[:MAX_LISTED]]
-    more = f" (and {len(fresh) - MAX_LISTED} more)" if len(fresh) > MAX_LISTED else ""
-    return _emit(event, additionalContext=f"Conflict radar: {'; '.join(facts)}{more}. "
+    return _emit(event, additionalContext=f"Conflict radar: {_facts(repo, fresh, 'the command')}. "
                                           "The branches will conflict there when merged.")
+
+
+def _overlap(repo: Repo, o: Other, path: str, spans: list[Span] | None = None) -> tuple | None:
+    """Where this worktree's changes (all, or only on these lines) meet the other's. Last item: git can merge them."""
+    d = repo.their_diff(o, path)
+    if not d or not d.hunks:
+        return None
+    mine = repo.my_diff(o, path)  # only what is still different from the merge base can conflict
+    new = [h for h in mine.hunks if spans is None or any(touches(h.new, s) for s in spans)]
+    hit = [t for t in d.old_spans if any(touches(h.old, t) for h in new)]
+    if not hit:
+        return None
+    return o, path, d, mine, hit, new, repo.merges(o, path, d, read_bytes(os.path.join(repo.me.path, path)))
+
+
+def _overlaps(repo: Repo, pairs: list[tuple[Other, str]]) -> list[tuple]:
+    git.parallel(repo.load_blobs, sorted({p for _, p in pairs}))
+    return [f for f in git.parallel(lambda pair: _overlap(repo, *pair), pairs) if f]
+
+
+def _conflicts(note: dict, found: list[tuple]) -> list[tuple]:
+    """Without the overlaps that git can merge; those are only counted in the log."""
+    out = [f for f in found if not f[-1]]
+    if len(out) < len(found):
+        note["clean"] = len(found) - len(out)
+    return out
+
+
+def _facts(repo: Repo, found: list[tuple], who: str) -> str:
+    facts = [f"{_what(repo, o, path, d, mine, hit)}, and {who} changed {fmt([h.new for h in new])}"
+             for o, path, d, mine, hit, new, _ in found[:MAX_LISTED]]
+    return "; ".join(facts) + (f" (and {len(found) - MAX_LISTED} more)" if len(found) > MAX_LISTED else "")
+
+
+def _new_conflicts(event: dict, note: dict, repo: Repo, contested: dict[str, list[Other]], files: dict) -> dict | None:
+    """The other side changed a file after this agent did, so no edit of this agent could be held for it."""
+    now = {}  # what both sides look like -> the pair: the same state is not compared twice
+    for p, others in contested.items():
+        for o in others:
+            theirs = o.wt.head if o.gone else _stamp(os.path.join(o.wt.path, p))
+            now[_slug(repo.me.path, o.wt.path, p, o.merge_base, repo.base, files[p]["stamp"], theirs)] = (o, p)
+    with session(event) as told:
+        seen = set(told.get("compared", []))
+    fresh = {k: pair for k, pair in now.items() if k not in seen}
+    if not fresh:
+        return None
+    failed = len(repo.unreadable)
+    bases = sorted({o.merge_base for o, _ in fresh.values()})
+    mine = dict(zip(bases, map(set, git.parallel(lambda b: repo.their_paths(Other(repo.me, b)), bases))))
+    both = [k for k, (o, p) in fresh.items() if p in mine[o.merge_base]]
+    found = _conflicts(note, _overlaps(repo, [fresh[k] for k in both[:MAX_PAIRS]]))
+    again = set(fresh if len(repo.unreadable) > failed else both[MAX_PAIRS:])  # not known yet: next time
+    new = []
+    with session(event) as told:
+        told["compared"] = [k for k in now if k not in again]
+        for f in found:
+            o, path, _, _, hit, hunks, _ = f
+            memo = _memo(told, repo, o, path)
+            known = [tuple(s) for s in memo["known"]]
+            if not _told([*known, *(tuple(s) for s in memo.get("shown", []))], hit, [h.old for h in hunks]):
+                memo["known"] = merge_spans([*known, *hit])
+                new.append(f)
+    if not new:
+        return None
+    note.update(decision="allow+conflict", path=sorted({f[1] for f in new})[:MAX_LISTED])
+    return _emit(event, additionalContext=f"Conflict radar: {_facts(repo, new, 'this worktree')}. The branches will conflict "
+                                          "there when merged. This is about work already in this worktree, not this command.")
 
 
 def _unreadable(event: dict, repo: Repo, note: dict) -> dict | None:
@@ -575,7 +650,15 @@ def session_start(event: dict, note: dict) -> dict | None:
     commit = dict(l.split(" ") for l in r.out.splitlines()) if r.ok else {}
     active = {w.name: briefing.last_active(w, int(commit.get(w.head, 0))) for w in report.worktrees}
     text = briefing.text(report, repo.me.path, active)
-    return _emit(event, additionalContext=text) if text else None
+    if not text:
+        return None
+    at = {w.name: w.path for w in report.worktrees}
+    named = {(at.get(n), p) for n, paths in briefing.conflicts(report, repo.me.path).items() for p in paths[:briefing.MAX_FILES]}
+    found = _overlaps(repo, [(o, p) for o in repo.others for path, p in named if path == o.wt.path])
+    with session(event) as told:  # apart from "known": the lines were not named, so an edit there is still held
+        for o, path, _, _, hit, *_ in found:
+            _memo(told, repo, o, path)["shown"] = hit
+    return _emit(event, additionalContext=text)
 
 
 def handle(event: dict) -> dict | None:

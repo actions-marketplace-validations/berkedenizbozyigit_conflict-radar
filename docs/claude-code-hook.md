@@ -19,6 +19,8 @@ scripts/try-hook.sh     # or try it first in a throwaway repo, your settings unt
   is held once. After every command that is not read-only, radar compares the files and reports
   changes that really landed on the other worktree's lines, also when the command failed. The same lines are
   reported once per session.
+- **The other agent came second**: before a Bash command that is not read-only, radar also checks whether another
+  worktree's later change now conflicts with work this worktree already has. The agent gets one note, never a hold.
 - Overlapping lines are not enough: radar merges that one file on trial (`git merge-file`, in a temp folder) and
   stays silent when git can merge it, for example when the same change was copied to both sides. A file that
   cannot be merged on trial is still reported. A hold before a Bash command is a guess, made without this check.

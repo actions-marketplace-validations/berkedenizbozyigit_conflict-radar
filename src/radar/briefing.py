@@ -33,6 +33,18 @@ def _files(paths: list[str]) -> str:
     return ", ".join(paths[:MAX_FILES]) + more
 
 
+def conflicts(report: Report, me: str) -> dict[str, list[str]]:
+    """Other worktree -> the files in which the worktree at `me` already conflicts with it."""
+    mine = next((w.name for w in report.worktrees if w.path == me), None)
+    clash = {}
+    for p in report.pairs:
+        if mine in (p.a, p.b) and p.a != p.b:
+            paths = [f.path for f in p.files if f.status == "conflict"]
+            if paths:
+                clash.setdefault(p.b if p.a == mine else p.a, []).extend(paths)
+    return {other: sorted(set(paths)) for other, paths in clash.items()}
+
+
 def text(report: Report, me: str, active: dict[str, float], now: float | None = None) -> str | None:
     """None when no other worktree has open work: silence costs nothing."""
     now = time.time() if now is None else now
@@ -46,15 +58,8 @@ def text(report: Report, me: str, active: dict[str, float], now: float | None = 
         out.append(f"- {w.name}{when}: {_files(sorted(f.renamed_to or f.path for f in w.files.values()))}")
     if len(others) > MAX_WORKTREES:
         out.append(f"- and {len(others) - MAX_WORKTREES} more worktrees")
-    mine = next((w.name for w in report.worktrees if w.path == me), None)
-    clash = {}
-    for p in report.pairs:
-        if mine in (p.a, p.b) and p.a != p.b:
-            paths = [f.path for f in p.files if f.status == "conflict"]
-            if paths:
-                clash.setdefault(p.b if p.a == mine else p.a, []).extend(paths)
-    for other, paths in clash.items():
-        out.append(f"This worktree already conflicts with {other} in: {_files(sorted(set(paths)))}")
+    for other, paths in conflicts(report, me).items():
+        out.append(f"This worktree already conflicts with {other} in: {_files(paths)}")
     unknown = [w.name for w in report.worktrees if w.status != "ok"]
     if unknown:
         out.append(f"Could not be read, so unknown: {', '.join(unknown[:MAX_WORKTREES])}")
